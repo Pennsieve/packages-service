@@ -46,7 +46,7 @@ The rotation follows AWS Secrets Manager's standard four-step process with Cloud
 
 #### Lambda Rotation Function
 - **Function**: `{environment}-{service_name}-key-rotation`
-- **Runtime**: Go on provided.al2
+- **Runtime**: Go on provided.al2023
 - **Grace Period**: 48 hours for seamless rotation
 - **Cleanup Schedule**: Every 12 hours via EventBridge
 - **Permissions**: 
