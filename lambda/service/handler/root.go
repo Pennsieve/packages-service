@@ -40,6 +40,12 @@ func (h *RequestHandler) handle(ctx context.Context) (*events.APIGatewayV2HTTPRe
 		if strings.HasPrefix(h.path, "/assets/") {
 			assetID := strings.TrimPrefix(h.path, "/assets/")
 			assetsHandler := ViewerAssetsHandler{RequestHandler: *h}
+			if id, ok := strings.CutSuffix(assetID, "/upload-credentials"); ok {
+				if h.method != http.MethodPost {
+					return h.logAndBuildError(fmt.Sprintf("method %s not allowed on /assets/{id}/upload-credentials", h.method), http.StatusMethodNotAllowed), nil
+				}
+				return assetsHandler.handleRenewUploadCredentials(ctx, id)
+			}
 			switch h.method {
 			case http.MethodGet:
 				return assetsHandler.handleGet(ctx, assetID)
