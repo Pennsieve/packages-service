@@ -203,7 +203,7 @@ func (h *ViewerAssetsHandler) handleCreate(ctx context.Context) (*events.APIGate
 	}
 
 	keyPrefix := ViewerAssetS3Prefix(orgID, datasetIntID, asset.ID)
-	creds, err := h.generateUploadCredentials(ctx, storageBucket, keyPrefix)
+	creds, err := issueUploadCredentials(ctx, h, storageBucket, keyPrefix)
 	if err != nil {
 		h.logger.LogErrorWithFields(logging.Fields{
 			logging.KeyError:         err,
@@ -228,6 +228,41 @@ func (h *ViewerAssetsHandler) handleCreate(ctx context.Context) (*events.APIGate
 	}
 
 	return h.buildResponse(resp, http.StatusCreated)
+}
+
+// handleRenewUploadCredentials issues fresh upload credentials for an asset
+// that is still uploading. The STS session is role-chained, so AWS caps it at
+// one hour; long uploads call this instead of creating a new asset.
+// Only the asset's creator may renew, and only while it is still 'created'.
+func (h *ViewerAssetsHandler) handleRenewUploadCredentials(ctx context.Context, assetID string) (*events.APIGatewayV2HTTPResponse, error) {
+	if !authorizer.HasRole(*h.claims, permissions.EditFiles) {
+		return h.logAndBuildError("unauthorized", http.StatusUnauthorized), nil
+	}
+
+	orgID := h.claims.OrgClaim.IntId
+	datasetIntID, err := h.resolveDatasetID(ctx, orgID, h.queryParams["dataset_id"])
+	if err != nil {
+		return h.logAndBuildErrorCause("failed to resolve dataset", http.StatusBadRequest, err), nil
+	}
+
+	var bucket string
+	query := fmt.Sprintf(`
+		SELECT s3_bucket FROM "%d".%s
+		WHERE id = $1 AND dataset_id = $2 AND created_by = $3 AND status = 'created'
+	`, orgID, viewerAssetsTable)
+	err = PennsieveDB.QueryRowContext(ctx, query, assetID, datasetIntID, h.claims.UserClaim.Id).Scan(&bucket)
+	if err == sql.ErrNoRows {
+		return h.logAndBuildError("asset not found or not uploading", http.StatusNotFound), nil
+	}
+	if err != nil {
+		return h.logAndBuildErrorCause("failed to fetch asset", http.StatusInternalServerError, err), nil
+	}
+
+	creds, err := issueUploadCredentials(ctx, h, bucket, ViewerAssetS3Prefix(orgID, datasetIntID, assetID))
+	if err != nil {
+		return h.logAndBuildErrorCause("failed to generate upload credentials", http.StatusInternalServerError, err), nil
+	}
+	return h.buildResponse(creds, http.StatusOK)
 }
 
 // handleList returns viewer assets for a dataset, in one of two modes:
@@ -703,6 +738,11 @@ func (h *ViewerAssetsHandler) linkedPackagesOrEmpty(ctx context.Context, orgID i
 }
 
 // AWS helpers
+
+// Issue upload credentials. A variable so tests can skip STS, which needs real AWS.
+var issueUploadCredentials = func(ctx context.Context, h *ViewerAssetsHandler, bucket, keyPrefix string) (*uploadCredentialsResponse, error) {
+	return h.generateUploadCredentials(ctx, bucket, keyPrefix)
+}
 
 func (h *ViewerAssetsHandler) generateUploadCredentials(ctx context.Context, bucket, keyPrefix string) (*uploadCredentialsResponse, error) {
 	roleARN := os.Getenv("UPLOAD_CREDENTIALS_ROLE_ARN")
