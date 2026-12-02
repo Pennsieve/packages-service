@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -50,7 +51,8 @@ func setupAssetsTestDB(t *testing.T) *store.TestDB {
 	t.Helper()
 	db := store.OpenDB(t)
 
-	// Seed DB has org schemas but no datasets — create one on demand
+	// Create the test dataset. The seed DB already has dataset 1 under another
+	// node ID, so overwrite it; skipping on conflict broke whichever test ran first.
 	_, err := db.DB.Exec(`INSERT INTO "2".dataset_status (id, name, display_name, color, created_at, updated_at)
 		VALUES (1, 'NO_STATUS', 'No Status', '#71747C', NOW(), NOW()) ON CONFLICT (id) DO NOTHING`)
 	require.NoError(t, err)
@@ -58,7 +60,7 @@ func setupAssetsTestDB(t *testing.T) *store.TestDB {
 		size, etag, description, license, tags, contributors, banner_id, readme_id)
 		VALUES (1, 'Assets Test Dataset', 'READY', $1, NOW(), NOW(), 1, 0, NOW(),
 		'', '', ARRAY[]::varchar[], ARRAY[]::varchar[], NULL, NULL)
-		ON CONFLICT (id) DO NOTHING`, assetsTestDatasetNodeID)
+		ON CONFLICT (id) DO UPDATE SET node_id = EXCLUDED.node_id`, assetsTestDatasetNodeID)
 	require.NoError(t, err)
 
 	originalDB := PennsieveDB
@@ -581,4 +583,19 @@ func TestRenewUploadCredentials_Refused(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, renewUploadCredentials(t, http.MethodPost, otherUsersAsset, assetsEditorClaims()).StatusCode)
 	assert.Equal(t, http.StatusUnauthorized, renewUploadCredentials(t, http.MethodPost, ownAsset, assetsViewerClaims()).StatusCode)
 	assert.Equal(t, http.StatusMethodNotAllowed, renewUploadCredentials(t, http.MethodGet, ownAsset, assetsEditorClaims()).StatusCode)
+}
+
+// An uppercase ID finds the same row, so the prefix must come from the stored
+// (lowercase) ID or the credentials point at a different S3 folder.
+func TestRenewUploadCredentials_UppercaseIDKeepsPrefix(t *testing.T) {
+	db := setupAssetsTestDB(t)
+	stubUploadCredentials(t)
+	assetID := insertUploadingAsset(t, db, 101, "created")
+
+	resp := renewUploadCredentials(t, http.MethodPost, strings.ToUpper(assetID), assetsEditorClaims())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	var creds uploadCredentialsResponse
+	require.NoError(t, json.Unmarshal([]byte(resp.Body), &creds))
+	assert.Equal(t, ViewerAssetS3Prefix(assetsTestOrgID, 1, assetID), creds.KeyPrefix)
 }

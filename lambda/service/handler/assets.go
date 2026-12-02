@@ -248,12 +248,13 @@ func (h *ViewerAssetsHandler) handleRenewUploadCredentials(ctx context.Context, 
 	// Only issue credentials for a real asset in this dataset, or a made-up ID
 	// gets write access to a prefix nothing tracks or cleans up. Also gives us
 	// the asset's bucket, and limits renewal to its creator while uploading.
-	var bucket string
+	// The prefix uses the stored ID: Postgres matches UUIDs in any case, S3 keys don't.
+	var storedID, bucket string
 	query := fmt.Sprintf(`
-		SELECT s3_bucket FROM "%d".%s
+		SELECT id, s3_bucket FROM "%d".%s
 		WHERE id = $1 AND dataset_id = $2 AND created_by = $3 AND status = 'created'
 	`, orgID, viewerAssetsTable)
-	err = PennsieveDB.QueryRowContext(ctx, query, assetID, datasetIntID, h.claims.UserClaim.Id).Scan(&bucket)
+	err = PennsieveDB.QueryRowContext(ctx, query, assetID, datasetIntID, h.claims.UserClaim.Id).Scan(&storedID, &bucket)
 	if err == sql.ErrNoRows {
 		return h.logAndBuildError("asset not found or not uploading", http.StatusNotFound), nil
 	}
@@ -261,7 +262,7 @@ func (h *ViewerAssetsHandler) handleRenewUploadCredentials(ctx context.Context, 
 		return h.logAndBuildErrorCause("failed to fetch asset", http.StatusInternalServerError, err), nil
 	}
 
-	creds, err := issueUploadCredentials(ctx, h, bucket, ViewerAssetS3Prefix(orgID, datasetIntID, assetID))
+	creds, err := issueUploadCredentials(ctx, h, bucket, ViewerAssetS3Prefix(orgID, datasetIntID, storedID))
 	if err != nil {
 		return h.logAndBuildErrorCause("failed to generate upload credentials", http.StatusInternalServerError, err), nil
 	}
