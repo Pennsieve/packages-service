@@ -245,6 +245,9 @@ func (h *ViewerAssetsHandler) handleRenewUploadCredentials(ctx context.Context, 
 		return h.logAndBuildErrorCause("failed to resolve dataset", http.StatusBadRequest, err), nil
 	}
 
+	// Only issue credentials for a real asset in this dataset, or a made-up ID
+	// gets write access to a prefix nothing tracks or cleans up. Also gives us
+	// the asset's bucket, and limits renewal to its creator while uploading.
 	var bucket string
 	query := fmt.Sprintf(`
 		SELECT s3_bucket FROM "%d".%s
