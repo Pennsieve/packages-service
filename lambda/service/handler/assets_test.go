@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/pennsieve/packages-service/api/logging"
 	"github.com/pennsieve/packages-service/api/store"
 	"github.com/pennsieve/pennsieve-go-core/pkg/authorizer"
@@ -50,7 +52,8 @@ func setupAssetsTestDB(t *testing.T) *store.TestDB {
 	t.Helper()
 	db := store.OpenDB(t)
 
-	// Seed DB has org schemas but no datasets — create one on demand
+	// Create the test dataset. The seed DB already has dataset 1 under another
+	// node ID, so overwrite it; skipping on conflict broke whichever test ran first.
 	_, err := db.DB.Exec(`INSERT INTO "2".dataset_status (id, name, display_name, color, created_at, updated_at)
 		VALUES (1, 'NO_STATUS', 'No Status', '#71747C', NOW(), NOW()) ON CONFLICT (id) DO NOTHING`)
 	require.NoError(t, err)
@@ -58,7 +61,7 @@ func setupAssetsTestDB(t *testing.T) *store.TestDB {
 		size, etag, description, license, tags, contributors, banner_id, readme_id)
 		VALUES (1, 'Assets Test Dataset', 'READY', $1, NOW(), NOW(), 1, 0, NOW(),
 		'', '', ARRAY[]::varchar[], ARRAY[]::varchar[], NULL, NULL)
-		ON CONFLICT (id) DO NOTHING`, assetsTestDatasetNodeID)
+		ON CONFLICT (id) DO UPDATE SET node_id = EXCLUDED.node_id`, assetsTestDatasetNodeID)
 	require.NoError(t, err)
 
 	originalDB := PennsieveDB
@@ -573,4 +576,82 @@ func TestPatchClearChatSession_PromotesToDataset(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(listResp2.Body), &after))
 	require.Len(t, after.Assets, 1)
 	assert.Equal(t, assetID, after.Assets[0].ID)
+}
+
+// stubUploadCredentials replaces STS with a fake issuer that echoes the bucket
+// and prefix it was asked for.
+func stubUploadCredentials(t *testing.T) {
+	t.Helper()
+	original := issueUploadCredentials
+	issueUploadCredentials = func(_ context.Context, _ *ViewerAssetsHandler, bucket, keyPrefix string) (*uploadCredentialsResponse, error) {
+		return &uploadCredentialsResponse{AccessKeyID: "fake", Bucket: bucket, KeyPrefix: keyPrefix}, nil
+	}
+	t.Cleanup(func() { issueUploadCredentials = original })
+}
+
+func insertUploadingAsset(t *testing.T, db *store.TestDB, createdBy int64, status string) string {
+	t.Helper()
+	var assetID string
+	err := db.DB.QueryRow(`
+		INSERT INTO "2".viewer_assets (dataset_id, name, asset_type, properties, s3_bucket, created_by, status)
+		VALUES (1, 'uploading', 'ts-zarr', '{}', 'asset-bucket', $1, $2) RETURNING id`, createdBy, status).Scan(&assetID)
+	require.NoError(t, err)
+	return assetID
+}
+
+func renewUploadCredentials(t *testing.T, method, assetID string, claims *authorizer.Claims) *events.APIGatewayV2HTTPResponse {
+	t.Helper()
+	req := newTestRequest(method, "/assets/"+assetID+"/upload-credentials", "renew-creds",
+		map[string]string{"dataset_id": assetsTestDatasetNodeID}, "")
+	resp, err := NewHandler(req, claims).WithDefaultService().handle(context.Background())
+	require.NoError(t, err)
+	return resp
+}
+
+func TestRenewUploadCredentials_SamePrefix(t *testing.T) {
+	db := setupAssetsTestDB(t)
+	stubUploadCredentials(t)
+	assetID := insertUploadingAsset(t, db, 101, "created")
+
+	resp := renewUploadCredentials(t, http.MethodPost, assetID, assetsEditorClaims())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	var creds uploadCredentialsResponse
+	require.NoError(t, json.Unmarshal([]byte(resp.Body), &creds))
+	assert.Equal(t, "asset-bucket", creds.Bucket)
+	assert.Equal(t, ViewerAssetS3Prefix(assetsTestOrgID, 1, assetID), creds.KeyPrefix)
+
+	// The asset row is untouched: no new asset, same status.
+	var count int
+	require.NoError(t, db.DB.QueryRow(`SELECT count(*) FROM "2".viewer_assets WHERE status = 'created'`).Scan(&count))
+	assert.Equal(t, 1, count)
+}
+
+func TestRenewUploadCredentials_Refused(t *testing.T) {
+	db := setupAssetsTestDB(t)
+	stubUploadCredentials(t)
+
+	readyAsset := insertUploadingAsset(t, db, 101, "ready")
+	otherUsersAsset := insertUploadingAsset(t, db, 202, "created")
+	ownAsset := insertUploadingAsset(t, db, 101, "created")
+
+	assert.Equal(t, http.StatusNotFound, renewUploadCredentials(t, http.MethodPost, readyAsset, assetsEditorClaims()).StatusCode)
+	assert.Equal(t, http.StatusNotFound, renewUploadCredentials(t, http.MethodPost, otherUsersAsset, assetsEditorClaims()).StatusCode)
+	assert.Equal(t, http.StatusUnauthorized, renewUploadCredentials(t, http.MethodPost, ownAsset, assetsViewerClaims()).StatusCode)
+	assert.Equal(t, http.StatusMethodNotAllowed, renewUploadCredentials(t, http.MethodGet, ownAsset, assetsEditorClaims()).StatusCode)
+}
+
+// An uppercase ID finds the same row, so the prefix must come from the stored
+// (lowercase) ID or the credentials point at a different S3 folder.
+func TestRenewUploadCredentials_UppercaseIDKeepsPrefix(t *testing.T) {
+	db := setupAssetsTestDB(t)
+	stubUploadCredentials(t)
+	assetID := insertUploadingAsset(t, db, 101, "created")
+
+	resp := renewUploadCredentials(t, http.MethodPost, strings.ToUpper(assetID), assetsEditorClaims())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	var creds uploadCredentialsResponse
+	require.NoError(t, json.Unmarshal([]byte(resp.Body), &creds))
+	assert.Equal(t, ViewerAssetS3Prefix(assetsTestOrgID, 1, assetID), creds.KeyPrefix)
 }

@@ -547,6 +547,49 @@ paths:
         '5XX':
           $ref: '#/components/responses/Error'
 
+  /assets/{asset_id}/upload-credentials:
+    post:
+      summary: Renew upload credentials for a viewer asset
+      description: |
+        Issues fresh temporary AWS credentials for the same S3 prefix as
+        asset creation. Upload credentials last at most one hour, so long
+        uploads call this before they expire. Only the asset's creator can
+        renew, and only while the asset status is `created`.
+      x-amazon-apigateway-integration:
+        $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
+      operationId: renewViewerAssetUploadCredentials
+      security:
+        - token_dataset_auth: [ ]
+      tags:
+        - Viewer Assets
+      parameters:
+        - in: path
+          name: asset_id
+          schema:
+            type: string
+            format: uuid
+          required: true
+          description: viewer asset UUID
+        - in: query
+          name: dataset_id
+          schema:
+            type: string
+          required: true
+          description: dataset node id
+      responses:
+        '200':
+          description: Fresh upload credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/uploadCredentials'
+        '404':
+          description: Asset not found, not created by the caller, or no longer uploading
+        '4XX':
+          $ref: '#/components/responses/Unauthorized'
+        '5XX':
+          $ref: '#/components/responses/Error'
+
 components:
   x-amazon-apigateway-integrations:
     packages-service:
