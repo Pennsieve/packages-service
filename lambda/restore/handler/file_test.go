@@ -247,6 +247,16 @@ func TestMessageHandler_handleFilePackage(t *testing.T) {
 				testFile.WithPublished(nil)
 			}),
 		},
+		// #13: before PackageFiles was read, only the first file's delete
+		// marker was removed and the package came back READY with the
+		// other files still hidden.
+		"unpublished multi-file package": {
+			sourcePackage: NewTestSourcePackage(7, datasetId, 1, func(testPackage *store.TestPackage) {
+				testPackage.Restoring()
+			}).WithSources(3, bucketName, func(testFile *store.TestFile) {
+				testFile.WithPublished(nil)
+			}),
+		},
 		"published file package": {
 			sourcePackage: NewTestSourcePackage(2, datasetId, 1, func(testPackage *store.TestPackage) {
 				testPackage.Restoring()
@@ -455,18 +465,25 @@ func (s *TestSourcePackage) DeleteFiles(ctx context.Context, t require.TestingT,
 	return s3KeyToDeleteMarkerVersion
 }
 
+// PutItemInputs returns the package's delete record the way process-jobs-
+// service writes it: one item per package, keyed by NodeId, holding the first
+// file and, for a multi-file package, a PackageFiles list with the others.
+// ObjectSize is the whole package's size.
 func (s *TestSourcePackage) PutItemInputs(t require.TestingT, deleteRecordTableName string, keyToDeleteVersionId map[string]string) []*dynamodb.PutItemInput {
-	var putItemInputs []*dynamodb.PutItemInput
-	for _, f := range s.Files {
-		deleteRecord := store.S3ObjectInfo{Bucket: f.S3Bucket, Key: f.S3Key, NodeId: s.Package.NodeId, Size: strconv.FormatInt(f.Size, 10), VersionId: keyToDeleteVersionId[f.S3Key]}
-		deleteRecordItem, err := attributevalue.MarshalMap(deleteRecord)
-		require.NoError(t, err, "error setting up item in delete record table")
-		putItemInputs = append(putItemInputs, &dynamodb.PutItemInput{
-			Item:      deleteRecordItem,
-			TableName: aws.String(deleteRecordTableName),
-		})
+	if len(s.Files) == 0 {
+		return nil
 	}
-	return putItemInputs
+	first := s.Files[0]
+	deleteRecord := store.S3ObjectInfo{Bucket: first.S3Bucket, Key: first.S3Key, NodeId: s.Package.NodeId, Size: strconv.FormatInt(s.Size(), 10), VersionId: keyToDeleteVersionId[first.S3Key]}
+	for _, f := range s.Files[1:] {
+		deleteRecord.PackageFiles = append(deleteRecord.PackageFiles, store.PackageFile{Bucket: f.S3Bucket, Key: f.S3Key, VersionId: keyToDeleteVersionId[f.S3Key]})
+	}
+	deleteRecordItem, err := attributevalue.MarshalMap(deleteRecord)
+	require.NoError(t, err, "error setting up item in delete record table")
+	return []*dynamodb.PutItemInput{{
+		Item:      deleteRecordItem,
+		TableName: aws.String(deleteRecordTableName),
+	}}
 }
 
 func (s *TestSourcePackage) Size() (size int64) {
