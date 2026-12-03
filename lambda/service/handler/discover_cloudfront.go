@@ -82,10 +82,17 @@ func (h *DiscoverCloudFrontSignedURLHandler) handleListAssets(ctx context.Contex
 	return h.runDiscoverList(ctx, list)
 }
 
+// publishedVersion is a succeeded version of a published dataset. number is 0
+// when the dataset has none. migrated changes how its files' s3_keys are laid out.
+type publishedVersion struct {
+	number   int
+	migrated bool
+}
+
 // publishedFiles is what latestPublishedFiles found: the dataset's latest
 // succeeded version, and the published path of each package's file in it.
 type publishedFiles struct {
-	version   int
+	version   publishedVersion
 	filePaths map[string]string
 }
 
@@ -93,9 +100,11 @@ type publishedFiles struct {
 type discoverList struct {
 	q                  listQuery
 	publishedDatasetID int64
-	// published is set by scope=all, which needs it before the list query.
-	// The other modes leave it nil, and runDiscoverList reads it afterwards.
-	published *publishedFiles
+	// version is the published version the response is for. Every mode picks
+	// it before the list query, and runDiscoverList trims the links against
+	// it, so the mode's own check and the trim agree on one version even if a
+	// newer one finishes publishing in between.
+	version publishedVersion
 }
 
 // packageModeList resolves a package_id request. On failure it returns the
@@ -104,7 +113,7 @@ func (h *DiscoverCloudFrontSignedURLHandler) packageModeList(ctx context.Context
 	h.logger.LogInfoWithFields(logging.Fields{logging.KeyPackageNodeID: packageNodeID},
 		"handling GET request for discover viewer assets")
 
-	orgID, datasetIntID, packageIntID, publishedDatasetID, err := h.resolveDiscoverPackage(ctx, packageNodeID)
+	pkg, err := h.resolveDiscoverPackage(ctx, packageNodeID)
 	if errors.Is(err, errPublishedPackageNotFound) {
 		return discoverList{}, h.logAndBuildErrorCause("failed to resolve published package", http.StatusNotFound, err)
 	}
@@ -112,9 +121,9 @@ func (h *DiscoverCloudFrontSignedURLHandler) packageModeList(ctx context.Context
 		return discoverList{}, h.logAndBuildErrorCause("failed to look up published package", http.StatusInternalServerError, err)
 	}
 
-	q := listQuery{orgID: orgID, datasetID: datasetIntID, packageID: packageIntID, mode: listByPackage,
+	q := listQuery{orgID: pkg.orgID, datasetID: pkg.datasetIntID, packageID: pkg.packageIntID, mode: listByPackage,
 		excludeChat: true, status: viewerAssetStatusReady}
-	return discoverList{q: q, publishedDatasetID: publishedDatasetID}, nil
+	return discoverList{q: q, publishedDatasetID: pkg.publishedDatasetID, version: pkg.version}, nil
 }
 
 // datasetModeList resolves a dataset_id request, with or without scope=all.
@@ -139,19 +148,24 @@ func (h *DiscoverCloudFrontSignedURLHandler) datasetModeList(ctx context.Context
 		publishedDatasetID: publishedDatasetID,
 	}
 	if scope != listScopeAll {
+		version, err := h.latestPublishedVersion(ctx, publishedDatasetID)
+		if err != nil {
+			return discoverList{}, h.logAndBuildErrorCause("failed to look up published version", http.StatusInternalServerError, err)
+		}
+		list.version = version
 		return list, nil
 	}
 
 	// scope=all: the published filter goes into the SQL, so limit/offset count
 	// only assets that will really be returned.
-	publishedIDs, published, err := h.publishedLinkedPackageIDs(ctx, orgID, datasetIntID, publishedDatasetID)
+	publishedIDs, version, err := h.publishedLinkedPackageIDs(ctx, orgID, datasetIntID, publishedDatasetID)
 	if err != nil {
 		return discoverList{}, h.logAndBuildErrorCause("failed to look up published packages", http.StatusInternalServerError, err)
 	}
 	list.q.mode = listDatasetAll
 	list.q.publishedLinksOnly = true
 	list.q.publishedPackageIDs = publishedIDs
-	list.published = published
+	list.version = version
 	return list, nil
 }
 
@@ -176,18 +190,11 @@ func (h *DiscoverCloudFrontSignedURLHandler) runDiscoverList(ctx context.Context
 		return h.logAndBuildErrorCause("failed to look up linked packages", http.StatusInternalServerError, err), nil
 	}
 
-	// scope=all already has the files for every linked package in the dataset.
-	// Reusing them means its filter and this trim agree on one version, even if
-	// a new version finishes publishing in between.
-	published := list.published
-	if published == nil {
-		version, filePaths, err := h.latestPublishedFiles(ctx, list.publishedDatasetID, linkedNodeIDs(linked))
-		if err != nil {
-			return h.logAndBuildErrorCause("failed to look up published packages", http.StatusInternalServerError, err), nil
-		}
-		published = &publishedFiles{version: version, filePaths: filePaths}
+	filePaths, err := publishedFilePaths(ctx, list.publishedDatasetID, list.version, linkedNodeIDs(linked))
+	if err != nil {
+		return h.logAndBuildErrorCause("failed to look up published packages", http.StatusInternalServerError, err), nil
 	}
-	linked = keepPublishedRefs(linked, published.filePaths)
+	linked = keepPublishedRefs(linked, filePaths)
 
 	assets := make([]viewerAssetResponse, 0, len(found))
 	var pathPrefixes []string
@@ -207,7 +214,7 @@ func (h *DiscoverCloudFrontSignedURLHandler) runDiscoverList(ctx context.Context
 		})
 	}
 
-	resp := listViewerAssetsResponse{Assets: assets, Version: published.version}
+	resp := listViewerAssetsResponse{Assets: assets, Version: list.version.number}
 	resp.setPage(list.q, total)
 
 	components, cookies := h.signViewerAssetsCloudFront(ctx, orgID, datasetIntID, pathPrefixes)
@@ -241,25 +248,25 @@ func discoverLinkedPackages(ctx context.Context, q listQuery, assets []viewerAss
 // publishedLinkedPackageIDs returns the integer IDs of the dataset's
 // asset-linked packages that are in the latest published version. scope=all
 // keeps an asset only if it has no links or a link to one of these. It also
-// returns what latestPublishedFiles found, so the caller can reuse it.
-func (h *DiscoverCloudFrontSignedURLHandler) publishedLinkedPackageIDs(ctx context.Context, orgID, datasetIntID, publishedDatasetID int64) ([]int64, *publishedFiles, error) {
+// returns the version it checked, so the caller can trim links against it.
+func (h *DiscoverCloudFrontSignedURLHandler) publishedLinkedPackageIDs(ctx context.Context, orgID, datasetIntID, publishedDatasetID int64) ([]int64, publishedVersion, error) {
 	linkedIDs, err := datasetLinkedPackageIDs(ctx, orgID, datasetIntID)
 	if err != nil {
-		return nil, nil, err
+		return nil, publishedVersion{}, err
 	}
 	nodeIDs := make([]string, 0, len(linkedIDs))
 	for nodeID := range linkedIDs {
 		nodeIDs = append(nodeIDs, nodeID)
 	}
 
-	version, filePaths, err := h.latestPublishedFiles(ctx, publishedDatasetID, nodeIDs)
+	latest, err := h.latestPublishedFiles(ctx, publishedDatasetID, nodeIDs)
 	if err != nil {
-		return nil, nil, err
+		return nil, publishedVersion{}, err
 	}
 
 	var published []int64
 	for nodeID, id := range linkedIDs {
-		if _, ok := filePaths[nodeID]; ok {
+		if _, ok := latest.filePaths[nodeID]; ok {
 			published = append(published, id)
 		}
 	}
@@ -272,7 +279,7 @@ func (h *DiscoverCloudFrontSignedURLHandler) publishedLinkedPackageIDs(ctx conte
 			logging.KeyCount:              len(linkedIDs),
 		}, "scope=all: dataset has package-linked assets but none of the packages are in the latest published version")
 	}
-	return published, &publishedFiles{version: version, filePaths: filePaths}, nil
+	return published, latest.version, nil
 }
 
 // datasetLinkedPackageIDs returns every package that a viewer asset in the
@@ -349,16 +356,24 @@ func uniqueStrings(values []string) []string {
 // Callers answer 404.
 var errPublishedPackageNotFound = errors.New("published package not found")
 
+// publishedPackage is a package found in its dataset's latest published version.
+type publishedPackage struct {
+	orgID, datasetIntID, packageIntID int64
+	publishedDatasetID                int64            // discover.public_datasets.id
+	version                           publishedVersion // the latest version, which has the package
+}
+
 // resolveDiscoverPackage checks that a package has a file in its dataset's
-// latest published version, and returns the source org ID, dataset integer ID,
-// package integer ID, and the published dataset ID (discover.public_datasets.id).
-// A package only in a failed or an older version returns errPublishedPackageNotFound.
-// Any other error is a failed lookup, not a missing package.
-func (h *DiscoverCloudFrontSignedURLHandler) resolveDiscoverPackage(ctx context.Context, packageNodeID string) (orgID, datasetIntID, packageIntID, publishedDatasetID int64, err error) {
+// latest published version, and returns where it lives in the workspace and
+// which version that was. A package only in a failed or an older version
+// returns errPublishedPackageNotFound. Any other error is a failed lookup, not
+// a missing package.
+func (h *DiscoverCloudFrontSignedURLHandler) resolveDiscoverPackage(ctx context.Context, packageNodeID string) (publishedPackage, error) {
 	if DiscoverDB == nil {
-		return 0, 0, 0, 0, fmt.Errorf("discover database not configured")
+		return publishedPackage{}, fmt.Errorf("discover database not configured")
 	}
 
+	var pkg publishedPackage
 	discoverQuery := `
 		SELECT pd.id, pd.source_organization_id, pd.source_dataset_id
 		FROM discover.public_file_versions fv
@@ -366,33 +381,34 @@ func (h *DiscoverCloudFrontSignedURLHandler) resolveDiscoverPackage(ctx context.
 		WHERE fv.source_package_id = $1
 		LIMIT 1
 	`
-	err = DiscoverDB.QueryRowContext(ctx, discoverQuery, packageNodeID).Scan(&publishedDatasetID, &orgID, &datasetIntID)
+	err := DiscoverDB.QueryRowContext(ctx, discoverQuery, packageNodeID).Scan(&pkg.publishedDatasetID, &pkg.orgID, &pkg.datasetIntID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, 0, 0, fmt.Errorf("%w: never published", errPublishedPackageNotFound)
+		return publishedPackage{}, fmt.Errorf("%w: never published", errPublishedPackageNotFound)
 	}
 	if err != nil {
-		return 0, 0, 0, 0, fmt.Errorf("failed to look up package in discover database: %w", err)
+		return publishedPackage{}, fmt.Errorf("failed to look up package in discover database: %w", err)
 	}
 
-	_, filePaths, err := h.latestPublishedFiles(ctx, publishedDatasetID, []string{packageNodeID})
+	latest, err := h.latestPublishedFiles(ctx, pkg.publishedDatasetID, []string{packageNodeID})
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return publishedPackage{}, err
 	}
-	if _, published := filePaths[packageNodeID]; !published {
-		return 0, 0, 0, 0, fmt.Errorf("%w: not in the latest published version", errPublishedPackageNotFound)
+	if _, published := latest.filePaths[packageNodeID]; !published {
+		return publishedPackage{}, fmt.Errorf("%w: not in the latest published version", errPublishedPackageNotFound)
 	}
+	pkg.version = latest.version
 
-	pennsieveQuery := fmt.Sprintf(`SELECT id FROM "%d".packages WHERE node_id = $1`, orgID)
-	err = PennsieveDB.QueryRowContext(ctx, pennsieveQuery, packageNodeID).Scan(&packageIntID)
+	pennsieveQuery := fmt.Sprintf(`SELECT id FROM "%d".packages WHERE node_id = $1`, pkg.orgID)
+	err = PennsieveDB.QueryRowContext(ctx, pennsieveQuery, packageNodeID).Scan(&pkg.packageIntID)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Published, but the workspace row is gone (e.g. purged): nothing to list.
-		return 0, 0, 0, 0, fmt.Errorf("%w: package not found in platform", errPublishedPackageNotFound)
+		return publishedPackage{}, fmt.Errorf("%w: package not found in platform", errPublishedPackageNotFound)
 	}
 	if err != nil {
-		return 0, 0, 0, 0, fmt.Errorf("failed to get package integer ID: %w", err)
+		return publishedPackage{}, fmt.Errorf("failed to get package integer ID: %w", err)
 	}
 
-	return orgID, datasetIntID, packageIntID, publishedDatasetID, nil
+	return pkg, nil
 }
 
 // resolveDiscoverDataset validates that a dataset is published via the Discover DB
@@ -432,12 +448,26 @@ func (h *DiscoverCloudFrontSignedURLHandler) resolveDiscoverDataset(ctx context.
 // A package is published if and only if it is in filePaths. A dataset with no
 // succeeded version gives version 0 and an empty map; that is not an error.
 // publishedDatasetID is discover.public_datasets.id.
-func (h *DiscoverCloudFrontSignedURLHandler) latestPublishedFiles(ctx context.Context, publishedDatasetID int64, nodeIDs []string) (version int, filePaths map[string]string, err error) {
+func (h *DiscoverCloudFrontSignedURLHandler) latestPublishedFiles(ctx context.Context, publishedDatasetID int64, nodeIDs []string) (publishedFiles, error) {
+	version, err := h.latestPublishedVersion(ctx, publishedDatasetID)
+	if err != nil {
+		return publishedFiles{}, err
+	}
+	filePaths, err := publishedFilePaths(ctx, publishedDatasetID, version, nodeIDs)
+	if err != nil {
+		return publishedFiles{}, err
+	}
+	return publishedFiles{version: version, filePaths: filePaths}, nil
+}
+
+// latestPublishedVersion returns the dataset's latest PUBLISH_SUCCEEDED version,
+// or version 0 if it has none (not an error).
+func (h *DiscoverCloudFrontSignedURLHandler) latestPublishedVersion(ctx context.Context, publishedDatasetID int64) (publishedVersion, error) {
 	if DiscoverDB == nil {
-		return 0, nil, fmt.Errorf("discover database not configured")
+		return publishedVersion{}, fmt.Errorf("discover database not configured")
 	}
 
-	var migrated bool
+	var version publishedVersion
 	versionQuery := `
 		SELECT version, migrated
 		FROM discover.public_dataset_versions
@@ -445,18 +475,28 @@ func (h *DiscoverCloudFrontSignedURLHandler) latestPublishedFiles(ctx context.Co
 		ORDER BY version DESC
 		LIMIT 1
 	`
-	err = DiscoverDB.QueryRowContext(ctx, versionQuery, publishedDatasetID, publishSucceededStatus).Scan(&version, &migrated)
+	err := DiscoverDB.QueryRowContext(ctx, versionQuery, publishedDatasetID, publishSucceededStatus).Scan(&version.number, &version.migrated)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, map[string]string{}, nil
+		return publishedVersion{}, nil
 	}
 	if err != nil {
-		return 0, nil, fmt.Errorf("failed to look up latest published version: %w", err)
+		return publishedVersion{}, fmt.Errorf("failed to look up latest published version: %w", err)
+	}
+	return version, nil
+}
+
+// publishedFilePaths returns, for each given package that has a file in the
+// version, that file's published path. A package is in that version if and
+// only if it is in the map. Version 0 (nothing published) gives an empty map.
+func publishedFilePaths(ctx context.Context, publishedDatasetID int64, version publishedVersion, nodeIDs []string) (map[string]string, error) {
+	filePaths := map[string]string{}
+	if version.number == 0 || len(nodeIDs) == 0 {
+		return filePaths, nil
+	}
+	if DiscoverDB == nil {
+		return nil, fmt.Errorf("discover database not configured")
 	}
 
-	filePaths = map[string]string{}
-	if len(nodeIDs) == 0 {
-		return version, filePaths, nil
-	}
 	// A package is often linked to several assets (e.g. a thumb and a zarr), so
 	// the same ID can come in more than once. Send each one only once.
 	nodeIDs = uniqueStrings(nodeIDs)
@@ -473,22 +513,22 @@ func (h *DiscoverCloudFrontSignedURLHandler) latestPublishedFiles(ctx context.Co
 		  AND fv.source_package_id = ANY($3::text[])
 		ORDER BY fv.source_package_id, fv.s3_key
 	`
-	rows, err := DiscoverDB.QueryContext(ctx, filesQuery, publishedDatasetID, version, pq.Array(nodeIDs))
+	rows, err := DiscoverDB.QueryContext(ctx, filesQuery, publishedDatasetID, version.number, pq.Array(nodeIDs))
 	if err != nil {
-		return 0, nil, fmt.Errorf("failed to query published files: %w", err)
+		return nil, fmt.Errorf("failed to query published files: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var nodeID, s3Key string
 		if err := rows.Scan(&nodeID, &s3Key); err != nil {
-			return 0, nil, fmt.Errorf("failed to scan published file: %w", err)
+			return nil, fmt.Errorf("failed to scan published file: %w", err)
 		}
-		filePaths[nodeID] = publishedFilePath(s3Key, publishedDatasetID, version, migrated)
+		filePaths[nodeID] = publishedFilePath(s3Key, publishedDatasetID, version.number, version.migrated)
 	}
 	if err := rows.Err(); err != nil {
-		return 0, nil, fmt.Errorf("failed to read published files: %w", err)
+		return nil, fmt.Errorf("failed to read published files: %w", err)
 	}
-	return version, filePaths, nil
+	return filePaths, nil
 }
 
 // publishedFilePath strips the storage prefix off a published file's s3_key,

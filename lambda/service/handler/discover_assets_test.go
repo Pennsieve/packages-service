@@ -346,6 +346,37 @@ func TestDiscoverListAssets_PackageMode_ReturnsEveryPublishedPackage(t *testing.
 	}, result.Assets[0].Packages)
 }
 
+// TestDiscoverListAssets_PackageMode_KeepsResolvedVersion verifies package mode
+// trims links against the version it found the package in, even if a newer
+// version (without the package) finishes publishing before the list runs. The
+// two halves of the request are run separately to put the publish in between.
+func TestDiscoverListAssets_PackageMode_KeepsResolvedVersion(t *testing.T) {
+	db := setupAssetsTestDB(t)
+	setupDiscoverStub(t, db)
+	createTestPackages(t, db, 2, 1)
+	assetID := insertDiscoverTestAsset(t, db, "multi-ac", 1, "", 5001, 5003)
+	publishDiscoverVersion(t, db, 1, publishSucceededStatus, "N:package:test-pkg-a", "N:package:test-pkg-c")
+
+	req := newTestRequest("GET", "/discover/assets", "discover-pinned-version",
+		map[string]string{"package_id": "N:package:test-pkg-a"}, "")
+	h := DiscoverCloudFrontSignedURLHandler{RequestHandler: *NewDiscoverHandler(req)}
+	list, errResp := h.packageModeList(context.Background(), "N:package:test-pkg-a")
+	require.Nil(t, errResp)
+
+	// Version 2 drops a, the requested package.
+	publishDiscoverVersion(t, db, 2, publishSucceededStatus, "N:package:test-pkg-c")
+
+	resp, err := h.runDiscoverList(context.Background(), list)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, resp.Body)
+	var result listViewerAssetsResponse
+	require.NoError(t, json.Unmarshal([]byte(resp.Body), &result))
+
+	assert.Equal(t, 1, result.Version)
+	require.Equal(t, []string{assetID}, assetIDs(result))
+	assert.Equal(t, []string{"N:package:test-pkg-a", "N:package:test-pkg-c"}, result.Assets[0].PackageIDs)
+}
+
 // TestDiscoverListAssets_PackageMode_OnlyInFailedVersion verifies a package
 // whose only file is in a failed version is not public: package mode is a 404.
 func TestDiscoverListAssets_PackageMode_OnlyInFailedVersion(t *testing.T) {

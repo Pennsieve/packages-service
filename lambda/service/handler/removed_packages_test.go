@@ -219,24 +219,21 @@ func TestRemovedPackages_ScopeAll(t *testing.T) {
 	assert.Equal(t, []string{removedTestPkgA}, result.Assets[1].PackageIDs)
 }
 
-// TestRemovedPackages_PatchLinksKeepsRemovedLinks checks that replacing an
-// asset's package_ids keeps its links to removed packages. The client never
-// sees those links, so it can't send them back; dropping them would stop a
-// restore from the trash from bringing the asset back.
-func TestRemovedPackages_PatchLinksKeepsRemovedLinks(t *testing.T) {
+// TestRemovedPackages_PatchLinksReplacesRemovedLinks checks that replacing an
+// asset's package_ids replaces every link, including links to removed packages
+// the client never saw. Restoring those packages afterwards doesn't re-link it.
+func TestRemovedPackages_PatchLinksReplacesRemovedLinks(t *testing.T) {
 	db := setupRemovedPackages(t)
 	assetID := insertDiscoverTestAsset(t, db, "linked-to-all", 0, "", 5001, 5002, 5003)
 
 	// The client saw package_ids [a] and sends it back unchanged.
-	body, _ := json.Marshal(updateViewerAssetRequest{PackageIDs: &[]string{removedTestPkgA}})
-	req := newTestRequest("PATCH", "/assets/"+assetID, "removed-patch-links",
-		map[string]string{"dataset_id": assetsTestDatasetNodeID}, string(body))
-	resp, err := NewHandler(req, assetsEditorClaims()).WithDefaultService().handle(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode, resp.Body)
+	status, body := sendAssetRequest(t, "PATCH", "/assets/"+assetID,
+		updateViewerAssetRequest{PackageIDs: &[]string{removedTestPkgA}})
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, []int{5001}, storedLinks(t, db, assetID), "links to b and c must be gone")
 
-	// Restore b from the trash and un-replace c: both links are still there.
-	_, err = db.DB.Exec(`UPDATE "2".packages SET state = 'READY' WHERE id = 5002`)
+	// Restore b from the trash and un-replace c: the asset stays linked to a only.
+	_, err := db.DB.Exec(`UPDATE "2".packages SET state = 'READY' WHERE id = 5002`)
 	require.NoError(t, err)
 	_, err = db.DB.Exec(`UPDATE "2".packages SET replaced_by_package_id = NULL WHERE id = 5003`)
 	require.NoError(t, err)
@@ -246,7 +243,114 @@ func TestRemovedPackages_PatchLinksKeepsRemovedLinks(t *testing.T) {
 		"package_id": removedTestPkgA,
 	})
 	require.Equal(t, []string{assetID}, assetIDs(result))
-	assert.Equal(t, []string{removedTestPkgA, removedTestPkgB, removedTestPkgC}, result.Assets[0].PackageIDs)
+	assert.Equal(t, []string{removedTestPkgA}, result.Assets[0].PackageIDs)
+}
+
+// TestRemovedPackages_PatchEmptyMakesDatasetScoped checks that PATCH
+// package_ids [] on an asset linked to a live and a trashed package clears both
+// links, so the asset really is dataset-scoped: it shows in the default list,
+// and doesn't vanish (404) because of the hidden link.
+func TestRemovedPackages_PatchEmptyMakesDatasetScoped(t *testing.T) {
+	db := setupRemovedPackages(t)
+	assetID := insertDiscoverTestAsset(t, db, "linked-to-a-and-b", 0, "", 5001, 5002)
+
+	status, body := sendAssetRequest(t, "PATCH", "/assets/"+assetID,
+		updateViewerAssetRequest{PackageIDs: &[]string{}})
+	require.Equal(t, http.StatusOK, status, body)
+
+	var result viewerAssetResponse
+	require.NoError(t, json.Unmarshal([]byte(body), &result))
+	assert.Equal(t, []string{}, result.PackageIDs)
+	assert.Equal(t, []int{}, storedLinks(t, db, assetID))
+
+	list := listWorkspaceAssets(t, map[string]string{"dataset_id": assetsTestDatasetNodeID})
+	assert.Equal(t, []string{assetID}, assetIDs(list))
+
+	getStatus, getBody := getAsset(t, assetID)
+	assert.Equal(t, http.StatusOK, getStatus, getBody)
+}
+
+// getAsset calls GET /assets/{id} as a viewer and returns the status and body.
+func getAsset(t *testing.T, assetID string) (int, string) {
+	t.Helper()
+	req := newTestRequest("GET", "/assets/"+assetID, "removed-get",
+		map[string]string{"dataset_id": assetsTestDatasetNodeID}, "")
+	resp, err := NewHandler(req, assetsViewerClaims()).WithDefaultService().handle(context.Background())
+	require.NoError(t, err)
+	return resp.StatusCode, resp.Body
+}
+
+// removedOnlyCases are assets whose links all point to removed packages.
+var removedOnlyCases = []struct {
+	name     string
+	packages []int
+}{
+	{name: "trashed", packages: []int{5002}},
+	{name: "replaced", packages: []int{5003}},
+	{name: "trashed and replaced", packages: []int{5002, 5003}},
+}
+
+// TestRemovedPackages_RemovedOnlyAssetIs404 checks that an asset whose links
+// all point to removed packages is gone: GET, PATCH and DELETE are 404, and
+// PATCH and DELETE change nothing.
+func TestRemovedPackages_RemovedOnlyAssetIs404(t *testing.T) {
+	for _, tc := range removedOnlyCases {
+		t.Run(tc.name+"/GET", func(t *testing.T) {
+			db := setupRemovedPackages(t)
+			assetID := insertDiscoverTestAsset(t, db, "removed-only", 0, "", tc.packages...)
+
+			status, body := getAsset(t, assetID)
+			assert.Equal(t, http.StatusNotFound, status, body)
+		})
+
+		t.Run(tc.name+"/PATCH", func(t *testing.T) {
+			db := setupRemovedPackages(t)
+			assetID := insertDiscoverTestAsset(t, db, "removed-only", 0, "", tc.packages...)
+
+			status, body := sendAssetRequest(t, "PATCH", "/assets/"+assetID, updateViewerAssetRequest{
+				Status:     strPtr("created"),
+				PackageIDs: &[]string{},
+			})
+
+			assert.Equal(t, http.StatusNotFound, status, body)
+			assert.Equal(t, tc.packages, storedLinks(t, db, assetID), "links must not change")
+			var stored string
+			require.NoError(t, db.DB.QueryRow(`SELECT status FROM "2".viewer_assets WHERE id = $1`, assetID).Scan(&stored))
+			assert.Equal(t, "ready", stored, "status must not change")
+		})
+
+		t.Run(tc.name+"/DELETE", func(t *testing.T) {
+			db := setupRemovedPackages(t)
+			assetID := insertDiscoverTestAsset(t, db, "removed-only", 0, "", tc.packages...)
+
+			req := newTestRequest("DELETE", "/assets/"+assetID, "removed-delete",
+				map[string]string{"dataset_id": assetsTestDatasetNodeID}, "")
+			resp, err := NewHandler(req, assetsEditorClaims()).WithDefaultService().handle(context.Background())
+			require.NoError(t, err)
+
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode, resp.Body)
+			var count int
+			require.NoError(t, db.DB.QueryRow(`SELECT COUNT(*) FROM "2".viewer_assets WHERE id = $1`, assetID).Scan(&count))
+			assert.Equal(t, 1, count, "the row must not be deleted")
+		})
+	}
+}
+
+// TestRemovedPackages_RestoreBringsRemovedOnlyAssetBack checks that an asset
+// hidden because its only package is in the trash shows again (GET is 200)
+// once the package is restored, since its link was kept.
+func TestRemovedPackages_RestoreBringsRemovedOnlyAssetBack(t *testing.T) {
+	db := setupRemovedPackages(t)
+	assetID := insertDiscoverTestAsset(t, db, "linked-to-b", 0, "", 5002)
+
+	status, body := getAsset(t, assetID)
+	require.Equal(t, http.StatusNotFound, status, body)
+
+	_, err := db.DB.Exec(`UPDATE "2".packages SET state = 'READY' WHERE id = 5002`)
+	require.NoError(t, err)
+
+	status, body = getAsset(t, assetID)
+	assert.Equal(t, http.StatusOK, status, body)
 }
 
 // TestRemovedPackages_ScopeAllTotalCount checks that total_count leaves out an

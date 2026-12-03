@@ -320,9 +320,13 @@ paths:
             `packages`;
           - with `scope=all`, an asset whose package links all point to
             removed packages is not listed (assets with no links still are);
+          - an asset whose package links all point to removed packages
+            counts as deleted: it is never listed, and GET, PATCH and DELETE
+            on it return 404 (assets with no links are dataset-scoped and
+            still shown);
           - `package_id` set to a removed package returns 404.
-        Links are never deleted, so restoring a package from the trash brings
-        its assets back.
+        Trashing a package doesn't delete its links, so restoring it brings its
+        assets back, unless a PATCH replaced the asset's `package_ids` meanwhile.
       x-amazon-apigateway-integration:
         $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
       operationId: listViewerAssets
@@ -418,7 +422,8 @@ paths:
         `cloudfront` signing model as the list endpoint). Used to render assets
         that are hidden from the dataset listing — notably chat-scoped figures.
         Authorization is dataset RBAC: the asset must belong to the dataset in
-        the `dataset_id` claim.
+        the `dataset_id` claim. An asset whose package links all point to
+        packages in the trash or replaced is 404, as if deleted.
       x-amazon-apigateway-integration:
         $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
       operationId: getViewerAsset
@@ -448,7 +453,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/getViewerAssetResponse'
         '404':
-          description: Asset not found
+          description: Asset not found, or its packages are all removed
         '4XX':
           $ref: '#/components/responses/Unauthorized'
         '5XX':
@@ -461,9 +466,10 @@ paths:
         (including `Ready` or `complete`) is a 400 and nothing is changed.
         404 if `package_ids` includes a package that is in the trash or was
         replaced; the message names them and nothing is changed. Unknown
-        packages, or packages from another dataset, are skipped. Replacing
-        `package_ids` keeps hidden links to removed packages, so a restore
-        from the trash brings them back.
+        packages, or packages from another dataset, are skipped. Sending
+        `package_ids` replaces all of the asset's links, including hidden links
+        to removed packages, so `[]` always makes it dataset-scoped. 404 if the
+        asset's links all point to removed packages; nothing is changed.
       x-amazon-apigateway-integration:
         $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
       operationId: updateViewerAsset
@@ -499,7 +505,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/viewerAsset'
         '404':
-          description: Asset not found, or a package in `package_ids` is in the trash or was replaced
+          description: Asset not found (or its packages are all removed), or a package in `package_ids` is in the trash or was replaced
         '4XX':
           $ref: '#/components/responses/Unauthorized'
         '5XX':
@@ -508,7 +514,8 @@ paths:
       summary: Delete a viewer asset and its S3 objects
       description: |
         Deletes the viewer asset record and all associated S3 objects
-        under the asset's prefix.
+        under the asset's prefix. 404 if the asset is not in the dataset, or
+        its package links all point to packages in the trash or replaced.
       x-amazon-apigateway-integration:
         $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
       operationId: deleteViewerAsset
@@ -533,6 +540,8 @@ paths:
       responses:
         '204':
           description: Asset deleted
+        '404':
+          description: Asset not found, or its packages are all removed
         '4XX':
           $ref: '#/components/responses/Unauthorized'
         '5XX':

@@ -177,11 +177,8 @@ func (h *ViewerAssetsHandler) handleCreate(ctx context.Context) (*events.APIGate
 	var resolvedPkgIDs []int64
 	if len(req.PackageIDs) > 0 {
 		resolvedPkgIDs, err = h.resolvePackageIDs(ctx, orgID, datasetIntID, req.PackageIDs)
-		if errors.Is(err, errPackageRemoved) {
-			return h.logAndBuildError(err.Error(), http.StatusNotFound), nil
-		}
 		if err != nil {
-			return h.logAndBuildErrorCause("failed to resolve packages", http.StatusBadRequest, err), nil
+			return h.packageResolutionError(err), nil
 		}
 	}
 
@@ -351,11 +348,12 @@ func (h *ViewerAssetsHandler) handleGet(ctx context.Context, assetID string) (*e
 
 	// Scope the lookup to the claimed dataset: that pairing is the authorization
 	// boundary (the caller proved dataset access via the dataset_id claim).
+	// An asset whose packages are all removed is gone, the same as in the list.
 	var a viewerAssetRow
 	query := fmt.Sprintf(`
-		SELECT id, dataset_id, name, asset_type, properties, s3_bucket, status, chat_session_id, created_at
-		FROM "%d".%s WHERE id = $1 AND dataset_id = $2
-	`, orgID, viewerAssetsTable)
+		SELECT va.id, va.dataset_id, va.name, va.asset_type, va.properties, va.s3_bucket, va.status, va.chat_session_id, va.created_at
+		FROM "%d".%s va WHERE va.id = $1 AND va.dataset_id = $2 AND %s
+	`, orgID, viewerAssetsTable, assetNotRemovedSQL(orgID))
 	err = PennsieveDB.QueryRowContext(ctx, query, assetID, datasetIntID).Scan(
 		&a.ID, &a.DatasetID, &a.Name, &a.AssetType, &a.Properties, &a.S3Bucket, &a.Status, &a.ChatSessionID, &a.CreatedAt)
 	if err == sql.ErrNoRows {
@@ -467,16 +465,26 @@ func (h *ViewerAssetsHandler) handleUpdate(ctx context.Context, assetID string) 
 		return h.logAndBuildErrorCause("failed to resolve dataset", http.StatusBadRequest, err), nil
 	}
 
+	// Check the asset is in the dataset before any write. The UPDATE below checks
+	// this too, but it doesn't run when only package_ids is sent, and the link
+	// writes go by asset ID alone: without this, an editor of one dataset could
+	// change the links of an asset in another. An asset whose packages are all
+	// removed is gone too (404), so it can't be edited back into view.
+	found, err := assetShownInDataset(ctx, orgID, assetID, datasetIntID)
+	if err != nil {
+		return h.logAndBuildErrorCause("failed to fetch asset", http.StatusInternalServerError, err), nil
+	}
+	if !found {
+		return h.logAndBuildError("asset not found", http.StatusNotFound), nil
+	}
+
 	// Resolve the new links before any write, so a removed package (404) or a
 	// failed lookup leaves the asset and its links exactly as they were.
 	var resolvedPkgIDs []int64
 	if req.PackageIDs != nil && len(*req.PackageIDs) > 0 {
 		resolvedPkgIDs, err = h.resolvePackageIDs(ctx, orgID, datasetIntID, *req.PackageIDs)
-		if errors.Is(err, errPackageRemoved) {
-			return h.logAndBuildError(err.Error(), http.StatusNotFound), nil
-		}
 		if err != nil {
-			return h.logAndBuildErrorCause("failed to resolve packages", http.StatusInternalServerError, err), nil
+			return h.packageResolutionError(err), nil
 		}
 	}
 
@@ -524,14 +532,12 @@ func (h *ViewerAssetsHandler) handleUpdate(ctx context.Context, assetID string) 
 
 	// Update package links if provided
 	if req.PackageIDs != nil {
-		// Only replace links to live packages. The client never sees links to
-		// removed packages, so it can't send them back; deleting them here would
-		// break a later restore from the trash.
-		deleteQuery := fmt.Sprintf(`
-			DELETE FROM "%[1]d".%[2]s vap
-			USING "%[1]d".packages p
-			WHERE vap.viewer_asset_id = $1 AND p.id = vap.package_id AND %[3]s
-		`, orgID, viewerAssetPackagesTable, livePackageSQL("p"))
+		// Replace every link, including links to removed packages the client
+		// never saw. Keeping those would let a PATCH leave the asset linked only
+		// to removed packages, which makes it 404 right after a 200. It also
+		// means [] always makes the asset dataset-scoped.
+		deleteQuery := fmt.Sprintf(`DELETE FROM "%d".%s WHERE viewer_asset_id = $1`,
+			orgID, viewerAssetPackagesTable)
 		if _, err := PennsieveDB.ExecContext(ctx, deleteQuery, assetID); err != nil {
 			h.logger.LogErrorWithFields(logging.Fields{
 				logging.KeyError:         err,
@@ -596,8 +602,11 @@ func (h *ViewerAssetsHandler) handleDelete(ctx context.Context, assetID string) 
 		return h.logAndBuildErrorCause("failed to resolve dataset", http.StatusBadRequest, err), nil
 	}
 
+	// An asset whose packages are all removed is already gone as far as the
+	// API is concerned, so deleting it is a 404 like GET. 868mvp0h9 cleans it up.
 	var s3Bucket string
-	fetchQuery := fmt.Sprintf(`SELECT s3_bucket FROM "%d".%s WHERE id = $1 AND dataset_id = $2`, orgID, viewerAssetsTable)
+	fetchQuery := fmt.Sprintf(`SELECT va.s3_bucket FROM "%d".%s va WHERE va.id = $1 AND va.dataset_id = $2 AND %s`,
+		orgID, viewerAssetsTable, assetNotRemovedSQL(orgID))
 	err = PennsieveDB.QueryRowContext(ctx, fetchQuery, assetID, datasetIntID).Scan(&s3Bucket)
 	if err == sql.ErrNoRows {
 		return h.logAndBuildError("asset not found", http.StatusNotFound), nil
@@ -712,6 +721,28 @@ func (h *ViewerAssetsHandler) resolvePackageIDs(ctx context.Context, orgID, data
 		return nil, fmt.Errorf("%w: %s", errPackageRemoved, strings.Join(removed, ", "))
 	}
 	return intIDs, nil
+}
+
+// packageResolutionError is the response POST and PATCH send when
+// resolvePackageIDs fails. A removed package is a 404 naming it. Unknown
+// packages are skipped, not errors, so anything else is a failed lookup: a 500.
+func (h *ViewerAssetsHandler) packageResolutionError(err error) *events.APIGatewayV2HTTPResponse {
+	if errors.Is(err, errPackageRemoved) {
+		return h.logAndBuildError(err.Error(), http.StatusNotFound)
+	}
+	return h.logAndBuildErrorCause("failed to resolve packages", http.StatusInternalServerError, err)
+}
+
+// assetShownInDataset reports whether the viewer asset is in the dataset and
+// not removed along with its packages (see assetNotRemovedSQL).
+func assetShownInDataset(ctx context.Context, orgID int64, assetID string, datasetIntID int64) (bool, error) {
+	query := fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM "%d".%s va WHERE va.id = $1 AND va.dataset_id = $2 AND %s)`,
+		orgID, viewerAssetsTable, assetNotRemovedSQL(orgID))
+	var exists bool
+	if err := PennsieveDB.QueryRowContext(ctx, query, assetID, datasetIntID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("failed to check asset is in dataset: %w", err)
+	}
+	return exists, nil
 }
 
 // resolveStorageBucket returns the bucket new viewer assets of the organization go
