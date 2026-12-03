@@ -106,10 +106,10 @@ type listQuery struct {
 	// assetType and status keep only assets with exactly this value. Empty means
 	// no filter. Discover always sets status to ready (no unfinished uploads).
 	assetType, status string
-	// liveLinksOnly leaves out assets whose package links are all to removed
-	// packages (see assetNotRemovedSQL). Assets with no links stay. Used by the
-	// authenticated scope=all.
-	liveLinksOnly bool
+	// hideRemoved leaves out assets linked to any removed package (see
+	// assetNotRemovedSQL). The authenticated list sets it in every mode.
+	// Discover doesn't: it goes by what was published.
+	hideRemoved bool
 	// publishedLinksOnly keeps assets with no package links, or with at least
 	// one link to a package in publishedPackageIDs. Used by discover scope=all,
 	// so the filter runs before limit/offset, not after.
@@ -162,7 +162,7 @@ func (q listQuery) build() (string, []any, error) {
 	if q.status != "" {
 		conditions = append(conditions, "va.status = "+param(q.status))
 	}
-	if q.liveLinksOnly {
+	if q.hideRemoved {
 		conditions = append(conditions, assetNotRemovedSQL(q.orgID))
 	}
 	if q.publishedLinksOnly {
@@ -194,15 +194,9 @@ func (q listQuery) build() (string, []any, error) {
 
 // unlinkedOrLinkedWhere returns a condition that keeps an asset if it has no
 // package links, or at least one link to a package matching packageCondition.
-// In packageCondition, `p` is the linked package.
-func (q listQuery) unlinkedOrLinkedWhere(packageCondition string) string {
-	return unlinkedOrLinkedSQL(q.orgID, packageCondition)
-}
-
-// unlinkedOrLinkedSQL is unlinkedOrLinkedWhere for queries that are not built
-// from a listQuery. The asset must be aliased `va`. The link rows are aliased
+// In packageCondition, `p` is the linked package. The link rows are aliased
 // `link`, not `vap`, so they never clash with package mode's outer join.
-func unlinkedOrLinkedSQL(orgID int64, packageCondition string) string {
+func (q listQuery) unlinkedOrLinkedWhere(packageCondition string) string {
 	return fmt.Sprintf(`(
 		NOT EXISTS (SELECT 1 FROM "%[1]d".%[2]s link WHERE link.viewer_asset_id = va.id)
 		OR EXISTS (
@@ -210,18 +204,23 @@ func unlinkedOrLinkedSQL(orgID int64, packageCondition string) string {
 			JOIN "%[1]d".packages p ON p.id = link.package_id
 			WHERE link.viewer_asset_id = va.id AND %[3]s
 		)
-	)`, orgID, viewerAssetPackagesTable, packageCondition)
+	)`, q.orgID, viewerAssetPackagesTable, packageCondition)
 }
 
 // assetNotRemovedSQL is true for an asset the authenticated API still shows:
-// one with no package links (dataset-scoped), or with at least one link to a
-// live package. An asset whose links all point to removed packages counts as
-// deleted along with them: the list leaves it out and GET, PATCH and DELETE
-// return 404. (Ticket 868mvp0h9 will delete such assets when their package is
-// trashed; until then this keeps the API acting as if it already does.)
-// The asset must be aliased `va`.
+// one with no link to a removed package (in the trash or replaced). An asset
+// linked to even one removed package counts as deleted along with it, e.g. a
+// ts-zarr built from several files when one of them is trashed: no list
+// returns it, and GET, PATCH, DELETE and upload-credential renewal return 404.
+// Assets with no links are dataset-scoped and still shown. (Ticket 868mvp0h9
+// will delete such assets when the package is trashed; until then this keeps
+// the API acting as if it already does.) The asset must be aliased `va`.
 func assetNotRemovedSQL(orgID int64) string {
-	return unlinkedOrLinkedSQL(orgID, livePackageSQL("p"))
+	return fmt.Sprintf(`NOT EXISTS (
+		SELECT 1 FROM "%[1]d".%[2]s link
+		JOIN "%[1]d".packages p ON p.id = link.package_id
+		WHERE link.viewer_asset_id = va.id AND NOT %[3]s
+	)`, orgID, viewerAssetPackagesTable, livePackageSQL("p"))
 }
 
 // queryViewerAssets runs a list query. It returns one page of rows and the

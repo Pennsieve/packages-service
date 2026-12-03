@@ -59,57 +59,21 @@ func listWorkspaceAssets(t *testing.T, params map[string]string) listViewerAsset
 	return result
 }
 
-// TestRemovedPackages_LeftOutOfList checks that listing by a live package only
-// reports the live package in package_ids, not the trashed or replaced ones.
-func TestRemovedPackages_LeftOutOfList(t *testing.T) {
+// TestRemovedPackages_PackageModeHidesAssetWithRemovedLink checks that listing
+// by a live package leaves out an asset that is also linked to a removed
+// package, and keeps one linked to the live package only.
+func TestRemovedPackages_PackageModeHidesAssetWithRemovedLink(t *testing.T) {
 	db := setupRemovedPackages(t)
-	assetID := insertDiscoverTestAsset(t, db, "linked-to-all", 0, "", 5001, 5002, 5003)
+	liveOnlyID := insertDiscoverTestAsset(t, db, "linked-to-a", 1, "", 5001)
+	insertDiscoverTestAsset(t, db, "linked-to-all", 0, "", 5001, 5002, 5003)
 
 	result := listWorkspaceAssets(t, map[string]string{
 		"dataset_id": assetsTestDatasetNodeID,
 		"package_id": removedTestPkgA,
 	})
 
-	require.Equal(t, []string{assetID}, assetIDs(result))
+	require.Equal(t, []string{liveOnlyID}, assetIDs(result))
 	assert.Equal(t, []string{removedTestPkgA}, result.Assets[0].PackageIDs)
-}
-
-// TestRemovedPackages_LeftOutOfGet checks that GET /assets/{id} only reports
-// the live package, in both package_ids and packages.
-func TestRemovedPackages_LeftOutOfGet(t *testing.T) {
-	db := setupRemovedPackages(t)
-	assetID := insertDiscoverTestAsset(t, db, "linked-to-all", 0, "", 5001, 5002, 5003)
-
-	req := newTestRequest("GET", "/assets/"+assetID, "removed-get",
-		map[string]string{"dataset_id": assetsTestDatasetNodeID}, "")
-	resp, err := NewHandler(req, assetsViewerClaims()).WithDefaultService().handle(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode, resp.Body)
-
-	var result getViewerAssetResponse
-	require.NoError(t, json.Unmarshal([]byte(resp.Body), &result))
-	assert.Equal(t, []string{removedTestPkgA}, result.Asset.PackageIDs)
-	assert.Equal(t, []assetPackageResponse{{PackageID: removedTestPkgA, Name: "Test Package 0"}}, result.Asset.Packages)
-}
-
-// TestRemovedPackages_LeftOutOfPatchResponse checks that a PATCH which does not
-// touch the links still only reports the live package (package_ids and packages).
-func TestRemovedPackages_LeftOutOfPatchResponse(t *testing.T) {
-	db := setupRemovedPackages(t)
-	assetID := insertDiscoverTestAsset(t, db, "linked-to-all", 0, "", 5001, 5002, 5003)
-
-	props := json.RawMessage(`{"colour":"red"}`)
-	body, _ := json.Marshal(updateViewerAssetRequest{Properties: &props})
-	req := newTestRequest("PATCH", "/assets/"+assetID, "removed-patch",
-		map[string]string{"dataset_id": assetsTestDatasetNodeID}, string(body))
-	resp, err := NewHandler(req, assetsEditorClaims()).WithDefaultService().handle(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode, resp.Body)
-
-	var result viewerAssetResponse
-	require.NoError(t, json.Unmarshal([]byte(resp.Body), &result))
-	assert.Equal(t, []string{removedTestPkgA}, result.PackageIDs)
-	assert.Equal(t, []assetPackageResponse{{PackageID: removedTestPkgA, Name: "Test Package 0"}}, result.Packages)
 }
 
 // TestRemovedPackages_ListByRemovedPackageIs404 checks that asking for the
@@ -146,27 +110,25 @@ func TestRemovedPackages_ListByUnknownPackageIs400(t *testing.T) {
 }
 
 // TestRemovedPackages_RestoreBringsLinksBack checks that the links of a trashed
-// package are kept, so taking it out of the trash shows them again.
+// package are kept, so taking it out of the trash shows its assets again.
 func TestRemovedPackages_RestoreBringsLinksBack(t *testing.T) {
 	db := setupRemovedPackages(t)
 	assetID := insertDiscoverTestAsset(t, db, "linked-to-a-and-b", 0, "", 5001, 5002)
 
-	// While b is in the trash, only a is reported.
+	// While b is in the trash, the asset is hidden.
 	before := listWorkspaceAssets(t, map[string]string{
 		"dataset_id": assetsTestDatasetNodeID,
 		"package_id": removedTestPkgA,
 	})
-	require.Equal(t, []string{assetID}, assetIDs(before))
-	require.Equal(t, []string{removedTestPkgA}, before.Assets[0].PackageIDs)
+	require.Empty(t, before.Assets)
 
 	// Restore b.
 	_, err := db.DB.Exec(`UPDATE "2".packages SET state = 'READY' WHERE id = 5002`)
 	require.NoError(t, err)
 
-	// Listing by b works again, and both packages are reported.
 	after := listWorkspaceAssets(t, map[string]string{
 		"dataset_id": assetsTestDatasetNodeID,
-		"package_id": removedTestPkgB,
+		"package_id": removedTestPkgA,
 	})
 	require.Equal(t, []string{assetID}, assetIDs(after))
 	assert.Equal(t, []string{removedTestPkgA, removedTestPkgB}, after.Assets[0].PackageIDs)
@@ -198,76 +160,26 @@ func TestRemovedPackages_DiscoverIgnoresRemoval(t *testing.T) {
 }
 
 // TestRemovedPackages_ScopeAll checks the authenticated scope=all list: an
-// asset linked only to removed packages is left out, an asset linked to a live
-// and a removed package is kept (reporting only the live one), and an unlinked
-// asset is kept.
+// asset linked to any removed package is left out, even if it is also linked
+// to a live one, while assets linked only to live packages and unlinked
+// assets are kept.
 func TestRemovedPackages_ScopeAll(t *testing.T) {
 	db := setupRemovedPackages(t)
 
 	// Newest first.
 	unlinkedID := insertDiscoverTestAsset(t, db, "unlinked", 1, "")
-	mixedID := insertDiscoverTestAsset(t, db, "linked-to-a-and-b", 2, "", 5001, 5002)
-	insertDiscoverTestAsset(t, db, "linked-to-b-and-c", 3, "", 5002, 5003)
+	liveOnlyID := insertDiscoverTestAsset(t, db, "linked-to-a", 2, "", 5001)
+	insertDiscoverTestAsset(t, db, "linked-to-a-and-b", 3, "", 5001, 5002)
+	insertDiscoverTestAsset(t, db, "linked-to-b-and-c", 4, "", 5002, 5003)
 
 	result := listWorkspaceAssets(t, map[string]string{
 		"dataset_id": assetsTestDatasetNodeID,
 		"scope":      "all",
 	})
 
-	require.Equal(t, []string{unlinkedID, mixedID}, assetIDs(result))
+	require.Equal(t, []string{unlinkedID, liveOnlyID}, assetIDs(result))
 	assert.Equal(t, []string{}, result.Assets[0].PackageIDs)
 	assert.Equal(t, []string{removedTestPkgA}, result.Assets[1].PackageIDs)
-}
-
-// TestRemovedPackages_PatchLinksReplacesRemovedLinks checks that replacing an
-// asset's package_ids replaces every link, including links to removed packages
-// the client never saw. Restoring those packages afterwards doesn't re-link it.
-func TestRemovedPackages_PatchLinksReplacesRemovedLinks(t *testing.T) {
-	db := setupRemovedPackages(t)
-	assetID := insertDiscoverTestAsset(t, db, "linked-to-all", 0, "", 5001, 5002, 5003)
-
-	// The client saw package_ids [a] and sends it back unchanged.
-	status, body := sendAssetRequest(t, "PATCH", "/assets/"+assetID,
-		updateViewerAssetRequest{PackageIDs: &[]string{removedTestPkgA}})
-	require.Equal(t, http.StatusOK, status, body)
-	assert.Equal(t, []int{5001}, storedLinks(t, db, assetID), "links to b and c must be gone")
-
-	// Restore b from the trash and un-replace c: the asset stays linked to a only.
-	_, err := db.DB.Exec(`UPDATE "2".packages SET state = 'READY' WHERE id = 5002`)
-	require.NoError(t, err)
-	_, err = db.DB.Exec(`UPDATE "2".packages SET replaced_by_package_id = NULL WHERE id = 5003`)
-	require.NoError(t, err)
-
-	result := listWorkspaceAssets(t, map[string]string{
-		"dataset_id": assetsTestDatasetNodeID,
-		"package_id": removedTestPkgA,
-	})
-	require.Equal(t, []string{assetID}, assetIDs(result))
-	assert.Equal(t, []string{removedTestPkgA}, result.Assets[0].PackageIDs)
-}
-
-// TestRemovedPackages_PatchEmptyMakesDatasetScoped checks that PATCH
-// package_ids [] on an asset linked to a live and a trashed package clears both
-// links, so the asset really is dataset-scoped: it shows in the default list,
-// and doesn't vanish (404) because of the hidden link.
-func TestRemovedPackages_PatchEmptyMakesDatasetScoped(t *testing.T) {
-	db := setupRemovedPackages(t)
-	assetID := insertDiscoverTestAsset(t, db, "linked-to-a-and-b", 0, "", 5001, 5002)
-
-	status, body := sendAssetRequest(t, "PATCH", "/assets/"+assetID,
-		updateViewerAssetRequest{PackageIDs: &[]string{}})
-	require.Equal(t, http.StatusOK, status, body)
-
-	var result viewerAssetResponse
-	require.NoError(t, json.Unmarshal([]byte(body), &result))
-	assert.Equal(t, []string{}, result.PackageIDs)
-	assert.Equal(t, []int{}, storedLinks(t, db, assetID))
-
-	list := listWorkspaceAssets(t, map[string]string{"dataset_id": assetsTestDatasetNodeID})
-	assert.Equal(t, []string{assetID}, assetIDs(list))
-
-	getStatus, getBody := getAsset(t, assetID)
-	assert.Equal(t, http.StatusOK, getStatus, getBody)
 }
 
 // getAsset calls GET /assets/{id} as a viewer and returns the status and body.
@@ -280,21 +192,23 @@ func getAsset(t *testing.T, assetID string) (int, string) {
 	return resp.StatusCode, resp.Body
 }
 
-// removedOnlyCases are assets whose links all point to removed packages.
-var removedOnlyCases = []struct {
+// removedLinkCases are assets linked to at least one removed package.
+var removedLinkCases = []struct {
 	name     string
 	packages []int
 }{
 	{name: "trashed", packages: []int{5002}},
 	{name: "replaced", packages: []int{5003}},
 	{name: "trashed and replaced", packages: []int{5002, 5003}},
+	{name: "live and trashed", packages: []int{5001, 5002}},
+	{name: "live and replaced", packages: []int{5001, 5003}},
 }
 
-// TestRemovedPackages_RemovedOnlyAssetIs404 checks that an asset whose links
-// all point to removed packages is gone: GET, PATCH and DELETE are 404, and
-// PATCH and DELETE change nothing.
-func TestRemovedPackages_RemovedOnlyAssetIs404(t *testing.T) {
-	for _, tc := range removedOnlyCases {
+// TestRemovedPackages_AssetWithRemovedPackageIs404 checks that an asset linked
+// to any removed package is gone, even if it is also linked to a live one:
+// GET, PATCH and DELETE are 404, and PATCH and DELETE change nothing.
+func TestRemovedPackages_AssetWithRemovedPackageIs404(t *testing.T) {
+	for _, tc := range removedLinkCases {
 		t.Run(tc.name+"/GET", func(t *testing.T) {
 			db := setupRemovedPackages(t)
 			assetID := insertDiscoverTestAsset(t, db, "removed-only", 0, "", tc.packages...)
@@ -336,10 +250,10 @@ func TestRemovedPackages_RemovedOnlyAssetIs404(t *testing.T) {
 	}
 }
 
-// TestRemovedPackages_RestoreBringsRemovedOnlyAssetBack checks that an asset
-// hidden because its only package is in the trash shows again (GET is 200)
-// once the package is restored, since its link was kept.
-func TestRemovedPackages_RestoreBringsRemovedOnlyAssetBack(t *testing.T) {
+// TestRemovedPackages_RestoreBringsAssetBack checks that an asset hidden
+// because its package is in the trash shows again (GET is 200) once the
+// package is restored, since its link was kept.
+func TestRemovedPackages_RestoreBringsAssetBack(t *testing.T) {
 	db := setupRemovedPackages(t)
 	assetID := insertDiscoverTestAsset(t, db, "linked-to-b", 0, "", 5002)
 
@@ -353,13 +267,14 @@ func TestRemovedPackages_RestoreBringsRemovedOnlyAssetBack(t *testing.T) {
 	assert.Equal(t, http.StatusOK, status, body)
 }
 
-// TestRemovedPackages_ScopeAllTotalCount checks that total_count leaves out an
-// asset whose links are all to removed packages, the same as the list does.
+// TestRemovedPackages_ScopeAllTotalCount checks that total_count leaves out
+// assets linked to a removed package, the same as the list does.
 func TestRemovedPackages_ScopeAllTotalCount(t *testing.T) {
 	db := setupRemovedPackages(t)
 	unlinkedID := insertDiscoverTestAsset(t, db, "unlinked", 1, "")
 	insertDiscoverTestAsset(t, db, "removed-only", 2, "", 5002, 5003)
 	insertDiscoverTestAsset(t, db, "live-and-removed", 3, "", 5001, 5002)
+	insertDiscoverTestAsset(t, db, "live-only", 4, "", 5001)
 
 	result := listWorkspaceAssets(t, map[string]string{
 		"dataset_id": assetsTestDatasetNodeID,
@@ -369,7 +284,7 @@ func TestRemovedPackages_ScopeAllTotalCount(t *testing.T) {
 
 	require.Equal(t, []string{unlinkedID}, assetIDs(result))
 	require.NotNil(t, result.TotalCount)
-	assert.Equal(t, 2, *result.TotalCount, "the removed-only asset must not be counted")
+	assert.Equal(t, 2, *result.TotalCount, "only the unlinked and live-only assets count")
 }
 
 // storedLinks returns the package IDs an asset is linked to in the DB, sorted.

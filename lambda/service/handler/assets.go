@@ -286,7 +286,7 @@ func (h *ViewerAssetsHandler) handleRenewUploadCredentials(ctx context.Context, 
 	// gets write access to a prefix nothing tracks or cleans up. Also gives us
 	// the asset's bucket, and limits renewal to its creator while uploading.
 	// The prefix uses the stored ID: Postgres matches UUIDs in any case, S3 keys don't.
-	// An asset whose packages are all removed is gone (404), like in GET.
+	// An asset linked to a removed package is gone (404), like in GET.
 	var storedID, bucket string
 	query := fmt.Sprintf(`
 		SELECT va.id, va.s3_bucket FROM "%d".%s va
@@ -356,8 +356,9 @@ func (h *ViewerAssetsHandler) handleList(ctx context.Context) (*events.APIGatewa
 		q = listQuery{orgID: orgID, datasetID: datasetIntID, packageID: packageIntID, mode: listByPackage}
 	case scope == listScopeAll:
 		q.mode = listDatasetAll
-		q.liveLinksOnly = true
 	}
+	// In every mode, an asset linked to a removed package is gone.
+	q.hideRemoved = true
 
 	q.assetType = h.queryParams["asset_type"]
 	q.status = status
@@ -389,7 +390,7 @@ func (h *ViewerAssetsHandler) handleGet(ctx context.Context, assetID string) (*e
 
 	// Scope the lookup to the claimed dataset: that pairing is the authorization
 	// boundary (the caller proved dataset access via the dataset_id claim).
-	// An asset whose packages are all removed is gone, the same as in the list.
+	// An asset linked to a removed package is gone, the same as in the list.
 	var a viewerAssetRow
 	query := fmt.Sprintf(`
 		SELECT va.id, va.dataset_id, va.name, va.asset_type, va.properties, va.s3_bucket, va.status, va.chat_session_id, va.created_at
@@ -509,8 +510,8 @@ func (h *ViewerAssetsHandler) handleUpdate(ctx context.Context, assetID string) 
 	// Check the asset is in the dataset before any write. The UPDATE below checks
 	// this too, but it doesn't run when only package_ids is sent, and the link
 	// writes go by asset ID alone: without this, an editor of one dataset could
-	// change the links of an asset in another. An asset whose packages are all
-	// removed is gone too (404), so it can't be edited back into view.
+	// change the links of an asset in another. An asset linked to a removed
+	// package is gone too (404), so it can't be edited back into view.
 	found, err := assetShownInDataset(ctx, orgID, assetID, datasetIntID)
 	if err != nil {
 		return h.logAndBuildErrorCause("failed to fetch asset", http.StatusInternalServerError, err), nil
@@ -573,10 +574,9 @@ func (h *ViewerAssetsHandler) handleUpdate(ctx context.Context, assetID string) 
 
 	// Update package links if provided
 	if req.PackageIDs != nil {
-		// Replace every link, including links to removed packages the client
-		// never saw. Keeping those would let a PATCH leave the asset linked only
-		// to removed packages, which makes it 404 right after a 200. It also
-		// means [] always makes the asset dataset-scoped.
+		// Replace every link. The asset check above means none of them is to a
+		// removed package, so this is exactly the list the client sent, and []
+		// makes the asset dataset-scoped.
 		deleteQuery := fmt.Sprintf(`DELETE FROM "%d".%s WHERE viewer_asset_id = $1`,
 			orgID, viewerAssetPackagesTable)
 		if _, err := PennsieveDB.ExecContext(ctx, deleteQuery, assetID); err != nil {
@@ -643,8 +643,8 @@ func (h *ViewerAssetsHandler) handleDelete(ctx context.Context, assetID string) 
 		return h.logAndBuildErrorCause("failed to resolve dataset", http.StatusBadRequest, err), nil
 	}
 
-	// An asset whose packages are all removed is already gone as far as the
-	// API is concerned, so deleting it is a 404 like GET. 868mvp0h9 cleans it up.
+	// An asset linked to a removed package is already gone as far as the API
+	// is concerned, so deleting it is a 404 like GET. 868mvp0h9 cleans it up.
 	var s3Bucket string
 	fetchQuery := fmt.Sprintf(`SELECT va.s3_bucket FROM "%d".%s va WHERE va.id = $1 AND va.dataset_id = $2 AND %s`,
 		orgID, viewerAssetsTable, assetNotRemovedSQL(orgID))

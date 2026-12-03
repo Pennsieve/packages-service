@@ -17,7 +17,7 @@ Dataset
 - A viewer asset can be linked to **zero or more packages** (many-to-many via a junction table).
   - An asset with **one or more** package links is *package-scoped*: it visualises data from those specific packages.
   - An asset with **zero** package links is *dataset-scoped*: it represents data at the dataset level (e.g. a cohort-wide UMAP). Scope is derived from the current state of the junction table — there is no `scope` column — and an asset can move between scopes by editing its `package_ids` via PATCH.
-  - An asset whose links **all** point to removed packages (in the trash or replaced) counts as deleted along with them: the API returns 404 for it (see [Removed packages are hidden](#get-packagesassets)). So in every response, `package_ids: []` means dataset-scoped.
+  - An asset linked to **any** removed package (in the trash or replaced) counts as deleted along with it, even if it is also linked to live packages (e.g. a `ts-zarr` built from several files when one is trashed). The API returns 404 for it (see [Removed packages are hidden](#get-packagesassets)). So in every response, `package_ids: []` means dataset-scoped.
 - Each viewer asset maps to a set of files stored under a single S3 prefix.
 
 ### Database Tables
@@ -206,10 +206,9 @@ Settings:
 
 **Removed packages are hidden.** A package is *removed* when it is in the trash (`state` `DELETING` or `DELETED`) or was replaced by a newer upload (`replaced_by_package_id` set). This applies to the list, single GET, PATCH, DELETE, POST and upload-credential renewal responses:
 
-- Removed packages are left out of each asset's `package_ids` and `packages`.
-- An asset whose package links **all** point to removed packages counts as deleted: no list mode returns it, and `GET`, `PATCH` and `DELETE /packages/assets/{asset_id}` and `POST /packages/assets/{asset_id}/upload-credentials` return 404. Assets with no links are dataset-scoped and still shown.
+- An asset linked to **any** removed package counts as deleted, even if it is also linked to live packages: no list mode returns it, and `GET`, `PATCH` and `DELETE /packages/assets/{asset_id}` and `POST /packages/assets/{asset_id}/upload-credentials` return 404. Assets with no links are dataset-scoped and still shown. So every asset the API returns has only live packages in `package_ids` and `packages`.
 - `?package_id=<removed package>` returns 404 ("package is in the trash or was replaced").
-- Trashing a package doesn't delete its links, so restoring it from the trash brings its assets back, unless a PATCH replaced the asset's `package_ids` in the meantime. ([868mvp0h9](https://app.clickup.com/t/8664796/868mvp0h9) will delete a package's assets when it is trashed. After that, a restore won't bring them back.)
+- Trashing a package doesn't delete its links, so restoring it from the trash brings its assets back. ([868mvp0h9](https://app.clickup.com/t/8664796/868mvp0h9) will delete a package's assets when it is trashed. After that, a restore won't bring them back.)
 
 #### PATCH /packages/assets/{asset_id}
 
@@ -219,8 +218,8 @@ Update an asset's status, properties, or linked packages.
 - **Query params**: `dataset_id` (required)
 - **Body fields** (all optional): `status`, `properties`, `package_ids`
 - **Validation**: `status`, when given, must be `created` or `ready`. Anything else (including `Ready` or `complete`) → 400, and nothing is changed.
-- **Links**: sending `package_ids` replaces **all** of the asset's links, including hidden links to removed packages. `[]` always makes the asset dataset-scoped. Restoring a removed package later doesn't re-link it.
-- **Errors**: 404 if the asset is not in `dataset_id`, or its links all point to removed packages; nothing is changed. 404 if `package_ids` includes a package that is in the trash or was replaced. The message names those packages, and nothing is changed (not the links, not the other fields). Unknown packages, or packages from another dataset, are skipped as before.
+- **Links**: sending `package_ids` replaces the asset's links with exactly that list. `[]` makes the asset dataset-scoped.
+- **Errors**: 404 if the asset is not in `dataset_id`, or it is linked to a removed package; nothing is changed. 404 if `package_ids` includes a package that is in the trash or was replaced. The message names those packages, and nothing is changed (not the links, not the other fields). Unknown packages, or packages from another dataset, are skipped as before.
 
 #### DELETE /packages/assets/{asset_id}
 
@@ -229,7 +228,7 @@ Delete an asset record and queue its S3 objects for cleanup.
 - **Permission**: `EditFiles`
 - **Query params**: `dataset_id` (required)
 - **Returns**: 204
-- **Errors**: 404 if the asset is not in `dataset_id`, or its links all point to removed packages (it is already gone as far as the API is concerned).
+- **Errors**: 404 if the asset is not in `dataset_id`, or it is linked to a removed package (it is already gone as far as the API is concerned).
 
 #### Known gap: chat-figure reads (needs a ticket)
 
