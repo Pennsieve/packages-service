@@ -112,7 +112,10 @@ func (h *MessageHandler) handleFilePackage(ctx context.Context, orgId int, datas
 				return h.errorf("no delete record found for %v", restoreInfo)
 			}
 			sqlStore.LogInfoWithFields(pennsievelog.Fields{pennsievelog.KeyPackageNodeID: restoreInfo.NodeId, pennsievelog.KeyDeleteMarker: *deleteMarker}, "delete marker found")
-			if deleteResponse, err := h.Store.Object.DeleteObjectsVersion(ctx, *deleteMarker); err != nil {
+			if missing := deleteMarker.MissingVersions(); len(missing) > 0 {
+				return h.errorf("delete record of %s has no delete marker version for %d file(s), e.g. %s/%s", restoreInfo.NodeId, len(missing), missing[0].Bucket, missing[0].Key)
+			}
+			if deleteResponse, err := h.Store.Object.DeleteObjectsVersion(ctx, deleteMarker.AllObjects()...); err != nil {
 				return h.errorf("error restoring S3 object %s: %w", deleteMarker, err)
 			} else if len(deleteResponse.AWSErrors) > 0 {
 				sqlStore.LogErrorWithFields(pennsievelog.Fields{pennsievelog.KeyPackageNodeID: restoreInfo.NodeId, pennsievelog.KeyS3Info: *deleteMarker}, "AWS error during S3 restore", deleteResponse.AWSErrors)

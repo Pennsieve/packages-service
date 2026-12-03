@@ -20,7 +20,10 @@ const (
 )
 
 var (
-	deleteMarkerVersionProjection = "NodeId, S3Bucket, S3Key, S3ObjectVersion, ObjectSize"
+	// PackageFiles lists a multi-file package's other files (process-jobs-
+	// service writes it for packages with more than one file). Without it a
+	// multi-file package restores only its first file.
+	deleteMarkerVersionProjection = "NodeId, S3Bucket, S3Key, S3ObjectVersion, ObjectSize, PackageFiles"
 )
 
 type DynamoDBStore struct {
@@ -50,6 +53,43 @@ type S3ObjectInfo struct {
 	Key       string `dynamodbav:"S3Key"`
 	VersionId string `dynamodbav:"S3ObjectVersion,omitempty"`
 	Size      string `dynamodbav:"ObjectSize"`
+	// PackageFiles are the package's other files, each with its own delete
+	// marker version. Empty for single-file packages.
+	PackageFiles []PackageFile `dynamodbav:"PackageFiles,omitempty"`
+}
+
+// PackageFile is one entry of a delete record's PackageFiles list.
+type PackageFile struct {
+	Bucket    string `dynamodbav:"S3Bucket"`
+	Key       string `dynamodbav:"S3Key"`
+	VersionId string `dynamodbav:"S3ObjectVersion,omitempty"`
+}
+
+// AllObjects returns the delete record's primary object followed by one
+// S3ObjectInfo per PackageFiles entry, all carrying the package's NodeId, so
+// a restore removes every file's delete marker, not just the first.
+func (o *S3ObjectInfo) AllObjects() []S3ObjectInfo {
+	all := make([]S3ObjectInfo, 0, 1+len(o.PackageFiles))
+	primary := *o
+	primary.PackageFiles = nil
+	all = append(all, primary)
+	for _, f := range o.PackageFiles {
+		all = append(all, S3ObjectInfo{NodeId: o.NodeId, Bucket: f.Bucket, Key: f.Key, VersionId: f.VersionId})
+	}
+	return all
+}
+
+// MissingVersions returns the objects in AllObjects with no delete marker
+// version. Restoring those cannot remove their marker, so the restore must
+// fail rather than mark the package READY with files still hidden.
+func (o *S3ObjectInfo) MissingVersions() []S3ObjectInfo {
+	var missing []S3ObjectInfo
+	for _, obj := range o.AllObjects() {
+		if obj.VersionId == "" {
+			missing = append(missing, obj)
+		}
+	}
+	return missing
 }
 
 func (o *S3ObjectInfo) GetSize() (int64, error) {
