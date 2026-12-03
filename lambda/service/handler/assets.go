@@ -286,11 +286,13 @@ func (h *ViewerAssetsHandler) handleRenewUploadCredentials(ctx context.Context, 
 	// gets write access to a prefix nothing tracks or cleans up. Also gives us
 	// the asset's bucket, and limits renewal to its creator while uploading.
 	// The prefix uses the stored ID: Postgres matches UUIDs in any case, S3 keys don't.
+	// An asset whose packages are all removed is gone (404), like in GET.
 	var storedID, bucket string
 	query := fmt.Sprintf(`
-		SELECT id, s3_bucket FROM "%d".%s
-		WHERE id = $1 AND dataset_id = $2 AND created_by = $3 AND status = 'created'
-	`, orgID, viewerAssetsTable)
+		SELECT va.id, va.s3_bucket FROM "%d".%s va
+		WHERE va.id = $1 AND va.dataset_id = $2 AND va.created_by = $3 AND va.status = 'created'
+		  AND %s
+	`, orgID, viewerAssetsTable, assetNotRemovedSQL(orgID))
 	err = PennsieveDB.QueryRowContext(ctx, query, assetID, datasetIntID, h.claims.UserClaim.Id).Scan(&storedID, &bucket)
 	if err == sql.ErrNoRows {
 		return h.logAndBuildError("asset not found or not uploading", http.StatusNotFound), nil

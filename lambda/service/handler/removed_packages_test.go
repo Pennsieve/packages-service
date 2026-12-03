@@ -485,3 +485,22 @@ func TestRemovedPackages_PatchWithLivePackageWorks(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, body)
 	assert.Equal(t, []int{5001}, storedLinks(t, db, assetID))
 }
+
+// TestRemovedPackages_RenewUploadCredentialsIs404 checks that an uploading
+// asset whose only package is trashed can't get fresh upload credentials,
+// the same as GET returns 404 for it. Restoring the package allows it again.
+func TestRemovedPackages_RenewUploadCredentialsIs404(t *testing.T) {
+	db := setupRemovedPackages(t)
+	stubUploadCredentials(t)
+	assetID := insertUploadingAsset(t, db, 101, "created")
+	_, err := db.DB.Exec(`INSERT INTO "2".viewer_asset_packages (viewer_asset_id, package_id) VALUES ($1, 5002)`, assetID)
+	require.NoError(t, err)
+
+	resp := renewUploadCredentials(t, http.MethodPost, assetID, assetsEditorClaims())
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, resp.Body)
+
+	_, err = db.DB.Exec(`UPDATE "2".packages SET state = 'READY' WHERE id = 5002`)
+	require.NoError(t, err)
+	resp = renewUploadCredentials(t, http.MethodPost, assetID, assetsEditorClaims())
+	assert.Equal(t, http.StatusOK, resp.StatusCode, resp.Body)
+}

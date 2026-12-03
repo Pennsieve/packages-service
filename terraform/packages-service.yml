@@ -554,7 +554,8 @@ paths:
         Issues fresh temporary AWS credentials for the same S3 prefix as
         asset creation. Upload credentials last at most one hour, so long
         uploads call this before they expire. Only the asset's creator can
-        renew, and only while the asset status is `created`.
+        renew, and only while the asset status is `created`. 404 if the
+        asset's package links all point to packages in the trash or replaced.
       x-amazon-apigateway-integration:
         $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
       operationId: renewViewerAssetUploadCredentials
@@ -584,7 +585,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/uploadCredentials'
         '404':
-          description: Asset not found, not created by the caller, or no longer uploading
+          description: Asset not found, not created by the caller, no longer uploading, or its packages are all removed
         '4XX':
           $ref: '#/components/responses/Unauthorized'
         '5XX':
