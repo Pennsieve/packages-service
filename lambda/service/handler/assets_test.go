@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/pennsieve/packages-service/api/logging"
 	"github.com/pennsieve/packages-service/api/store"
 	"github.com/pennsieve/pennsieve-go-core/pkg/authorizer"
 	"github.com/pennsieve/pennsieve-go-core/pkg/models/dataset"
@@ -390,6 +391,61 @@ func TestPatchPackageLinks_AddToEmpty_BecomesPackageScoped(t *testing.T) {
 	var dsResult listViewerAssetsResponse
 	require.NoError(t, json.Unmarshal([]byte(dsResp.Body), &dsResult))
 	assert.Empty(t, dsResult.Assets)
+}
+
+// TestPatchPackageLinks_AssetInOtherDataset_Is404 checks that an editor of
+// dataset 1 can't change the links of an asset in dataset 2 by sending
+// dataset 1 as dataset_id. Only package_ids is sent, so the field UPDATE (which
+// checks the dataset) doesn't run: the asset check must stop the link writes.
+func TestPatchPackageLinks_AssetInOtherDataset_Is404(t *testing.T) {
+	cases := []struct {
+		name       string
+		packageIDs []string
+	}{
+		{name: "replace with a package of the caller's dataset", packageIDs: []string{"N:package:test-pkg-a"}},
+		{name: "clear all links", packageIDs: []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupAssetsTestDB(t)
+			createTestPackages(t, db, 2, 1)
+
+			// Dataset 2, with its own package 6001 and an asset linked to it.
+			_, err := db.DB.Exec(`INSERT INTO "2".datasets (id, name, state, node_id, created_at, updated_at, status_id,
+				size, etag, description, license, tags, contributors, banner_id, readme_id)
+				VALUES (2, 'Other Dataset', 'READY', 'N:dataset:test-2', NOW(), NOW(), 1, 0, NOW(),
+				'', '', ARRAY[]::varchar[], ARRAY[]::varchar[], NULL, NULL)`)
+			require.NoError(t, err)
+			_, err = db.DB.Exec(`INSERT INTO "2".packages (id, name, type, state, dataset_id, node_id, owner_id, created_at, updated_at)
+				VALUES (6001, 'Other Package', 'Image', 'READY', 2, 'N:package:other-pkg', 1, NOW(), NOW())`)
+			require.NoError(t, err)
+			var otherAssetID string
+			require.NoError(t, db.DB.QueryRow(`
+				INSERT INTO "2".viewer_assets (dataset_id, name, asset_type, properties, s3_bucket, created_by)
+				VALUES (2, 'other-asset', 'thumb', '{}', 'test-storage-bucket', 101) RETURNING id`).Scan(&otherAssetID))
+			_, err = db.DB.Exec(`INSERT INTO "2".viewer_asset_packages (viewer_asset_id, package_id) VALUES ($1, 6001)`, otherAssetID)
+			require.NoError(t, err)
+
+			status, body := sendAssetRequest(t, "PATCH", "/assets/"+otherAssetID,
+				updateViewerAssetRequest{PackageIDs: &tc.packageIDs})
+
+			assert.Equal(t, http.StatusNotFound, status, body)
+			assert.Equal(t, []int{6001}, storedLinks(t, db, otherAssetID), "the other dataset's links must not change")
+		})
+	}
+}
+
+// TestPackageResolutionError checks how POST and PATCH answer a failed
+// resolvePackageIDs: a removed package is a 404 naming it, anything else a 500.
+func TestPackageResolutionError(t *testing.T) {
+	h := &ViewerAssetsHandler{RequestHandler{logger: logging.NewLogWithFields(nil)}}
+
+	removed := h.packageResolutionError(fmt.Errorf("%w: %s", errPackageRemoved, "N:package:test-pkg-b"))
+	assert.Equal(t, http.StatusNotFound, removed.StatusCode)
+	assert.Contains(t, removed.Body, "N:package:test-pkg-b")
+
+	failed := h.packageResolutionError(fmt.Errorf("failed to resolve package IDs: %w", sql.ErrConnDone))
+	assert.Equal(t, http.StatusInternalServerError, failed.StatusCode)
 }
 
 // TestListViewerAssets_ExcludesChatScoped verifies a chat-scoped asset
