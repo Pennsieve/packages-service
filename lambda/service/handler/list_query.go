@@ -82,12 +82,16 @@ func parsePage(params map[string]string, scope string) (limit, offset int, err e
 	return limit, offset, nil
 }
 
-// livePackageSQL is true for a package that is not "removed": not in the trash
-// (DELETING/DELETED) and not replaced by a newer upload. The viewer-asset code
-// only defines "removed" here, so the list filter and the package lookups can't drift.
-// alias is the SQL alias of the packages table in the query.
+// livePackageSQL is true for a package that is not "removed", i.e. not in the
+// trash (DELETING/DELETED). A replaced package counts too: replacing a file
+// (go-core AddPackagesWithConflict) puts the old package in DELETING.
+// It checks state only, not replaced_by_package_id, because a restore takes the
+// package out of the trash without clearing replaced_by_package_id, and the
+// restored package's assets should come back like any other restore.
+// The viewer-asset code only defines "removed" here, so the list filter and the
+// package lookups can't drift. alias is the SQL alias of the packages table.
 func livePackageSQL(alias string) string {
-	return fmt.Sprintf(`(%[1]s.state NOT IN ('DELETING', 'DELETED') AND %[1]s.replaced_by_package_id IS NULL)`, alias)
+	return fmt.Sprintf(`(%s.state NOT IN ('DELETING', 'DELETED'))`, alias)
 }
 
 // listQuery describes a viewer-asset list. The authenticated list (GET /assets)

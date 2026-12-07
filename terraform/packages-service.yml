@@ -314,15 +314,16 @@ paths:
         Otherwise every match is returned, as before.
 
         Removed packages are hidden. A package is removed when it is in the
-        trash (`state` `DELETING` or `DELETED`) or was replaced by a newer
-        upload (`replaced_by_package_id` set):
+        trash (`state` `DELETING` or `DELETED`); a package replaced by a newer
+        upload counts, because replacing it puts it in `DELETING`. Only the
+        state is checked, so a restored replaced package is live again:
           - an asset linked to any removed package counts as deleted, even if
             it is also linked to live packages: it is never listed, and GET,
             PATCH, DELETE and upload-credential renewal on it return 404
             (assets with no links are dataset-scoped and still shown);
           - `package_id` set to a removed package returns 404.
-        Trashing a package doesn't delete its links, so restoring it brings its
-        assets back.
+        Trashing or replacing a package doesn't delete its links, so restoring
+        it brings its assets back.
       x-amazon-apigateway-integration:
         $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
       operationId: listViewerAssets

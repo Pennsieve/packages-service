@@ -14,7 +14,8 @@ import (
 // In these tests (packages from createTestPackages):
 //   - a (5001) is live
 //   - b (5002) is in the trash (state DELETED)
-//   - c (5003) was replaced by a newer upload (replaced_by_package_id = 5001)
+//   - c (5003) was replaced by a newer upload: state DELETING and
+//     replaced_by_package_id = 5001, as the real replace path leaves it
 const (
 	removedTestPkgA = "N:package:test-pkg-a"
 	removedTestPkgB = "N:package:test-pkg-b"
@@ -28,10 +29,11 @@ func trashPackage(t *testing.T, db *store.TestDB, packageID int) {
 	require.NoError(t, err)
 }
 
-// replacePackage marks a package as replaced by a newer upload.
+// replacePackage marks a package as replaced by a newer upload, the way
+// go-core's AddPackagesWithConflict does: state DELETING and replaced_by set.
 func replacePackage(t *testing.T, db *store.TestDB, packageID, replacedByID int) {
 	t.Helper()
-	_, err := db.DB.Exec(`UPDATE "2".packages SET replaced_by_package_id = $2 WHERE id = $1`, packageID, replacedByID)
+	_, err := db.DB.Exec(`UPDATE "2".packages SET state = 'DELETING', replaced_by_package_id = $2 WHERE id = $1`, packageID, replacedByID)
 	require.NoError(t, err)
 }
 
@@ -265,6 +267,31 @@ func TestRemovedPackages_RestoreBringsAssetBack(t *testing.T) {
 
 	status, body = getAsset(t, assetID)
 	assert.Equal(t, http.StatusOK, status, body)
+}
+
+// TestRemovedPackages_RestoreAfterReplaceBringsAssetBack checks that restoring
+// a replaced package brings its assets back. A restore moves the package out
+// of the trash but leaves replaced_by_package_id set, so "removed" must go by
+// state alone.
+func TestRemovedPackages_RestoreAfterReplaceBringsAssetBack(t *testing.T) {
+	db := setupRemovedPackages(t)
+	assetID := insertDiscoverTestAsset(t, db, "linked-to-c", 0, "", 5003)
+
+	// The replaced package reaches the trash (DELETED); its asset is gone.
+	_, err := db.DB.Exec(`UPDATE "2".packages SET state = 'DELETED' WHERE id = 5003`)
+	require.NoError(t, err)
+	status, body := getAsset(t, assetID)
+	require.Equal(t, http.StatusNotFound, status, body)
+
+	// Restore it (DELETED -> RESTORING), with replaced_by_package_id still set.
+	_, err = db.DB.Exec(`UPDATE "2".packages SET state = 'RESTORING' WHERE id = 5003`)
+	require.NoError(t, err)
+
+	status, body = getAsset(t, assetID)
+	assert.Equal(t, http.StatusOK, status, body)
+	var result getViewerAssetResponse
+	require.NoError(t, json.Unmarshal([]byte(body), &result))
+	assert.Equal(t, []string{removedTestPkgC}, result.Asset.PackageIDs)
 }
 
 // TestRemovedPackages_ScopeAllTotalCount checks that total_count leaves out

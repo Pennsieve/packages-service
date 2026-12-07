@@ -204,11 +204,11 @@ Settings:
 - **Returns**: Array of assets (each with `asset_url`, `package_ids` and `packages`) plus CloudFront signing params. Paginated lists also have `total_count`, `limit` and `offset` (see [List response fields](#list-response-fields)).
 - **Errors**: 400 for a bad `scope`, `status`, `limit` or `offset`, or for a `package_id` that is unknown or in another dataset. 404 for a `package_id` that is in the trash or was replaced.
 
-**Removed packages are hidden.** A package is *removed* when it is in the trash (`state` `DELETING` or `DELETED`) or was replaced by a newer upload (`replaced_by_package_id` set). This applies to the list, single GET, PATCH, DELETE, POST and upload-credential renewal responses:
+**Removed packages are hidden.** A package is *removed* when it is in the trash (`state` `DELETING` or `DELETED`). A package replaced by a newer upload counts, because replacing it puts it in `DELETING`. Only the state is checked, not `replaced_by_package_id`, so a restored replaced package is live again. This applies to the list, single GET, PATCH, DELETE, POST and upload-credential renewal responses:
 
 - An asset linked to **any** removed package counts as deleted, even if it is also linked to live packages: no list mode returns it, and `GET`, `PATCH` and `DELETE /packages/assets/{asset_id}` and `POST /packages/assets/{asset_id}/upload-credentials` return 404. Assets with no links are dataset-scoped and still shown. So every asset the API returns has only live packages in `package_ids` and `packages`.
 - `?package_id=<removed package>` returns 404 ("package is in the trash or was replaced").
-- Trashing a package doesn't delete its links, so restoring it from the trash brings its assets back. ([868mvp0h9](https://app.clickup.com/t/8664796/868mvp0h9) will delete a package's assets when it is trashed. After that, a restore won't bring them back.)
+- Trashing or replacing a package doesn't delete its links, so restoring it from the trash brings its assets back. A replaced package's assets stay with it: they never move to the new package, which gets its own. ([868mvp0h9](https://app.clickup.com/t/8664796/868mvp0h9) will delete a package's assets when it is trashed. After that, a restore won't bring them back.)
 
 #### PATCH /packages/assets/{asset_id}
 
