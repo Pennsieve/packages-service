@@ -119,7 +119,11 @@ func (h *MessageHandler) handleFolderPackage(ctx context.Context, orgId int, dat
 				}
 				var objectInfos []store.S3ObjectInfo
 				for _, objectInfo := range deleteMarkerResp {
-					objectInfos = append(objectInfos, *objectInfo)
+					if missing := objectInfo.MissingVersions(); len(missing) > 0 {
+						return h.errorf("delete record of %s has no delete marker version for %d file(s), e.g. %s/%s", objectInfo.NodeId, len(missing), missing[0].Bucket, missing[0].Key)
+					}
+					// Every file of a multi-file package, not just the first.
+					objectInfos = append(objectInfos, objectInfo.AllObjects()...)
 				}
 
 				if deleteResponse, err := h.Store.Object.DeleteObjectsVersion(ctx, objectInfos...); err != nil {
