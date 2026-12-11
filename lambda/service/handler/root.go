@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -16,8 +17,7 @@ func (h *RequestHandler) handle(ctx context.Context) (*events.APIGatewayV2HTTPRe
 		restoreHandler := RestoreHandler{RequestHandler: *h}
 		return restoreHandler.handle(ctx)
 	case "/download-manifest":
-		downloadHandler := DownloadManifestHandler{RequestHandler: *h}
-		return downloadHandler.handle(ctx)
+		return downloadManifestGone(), nil
 	case "/formats":
 		formatsHandler := FormatsHandler{RequestHandler: *h}
 		switch h.method {
@@ -59,4 +59,15 @@ func (h *RequestHandler) handle(ctx context.Context) (*events.APIGatewayV2HTTPRe
 		}
 		return h.logAndBuildError("resource not found: "+h.path, http.StatusNotFound), nil
 	}
+}
+
+// downloadManifestMovedMessage tells callers of the removed download manifest
+// where downloads went. Same wording as pennsieve-api's 410.
+const downloadManifestMovedMessage = "Downloads of workspace files moved to the download service (https://api2.pennsieve.io/downloads): use the Pennsieve agent, POST /downloads/files/url for one package's file, or POST /downloads/manifests for many. Large datasets are best analyzed where they are stored, with Pennsieve analysis and workflows."
+
+// downloadManifestGone answers the removed POST /download-manifest. It signed
+// links outside download-service, which caps and records workspace downloads.
+func downloadManifestGone() *events.APIGatewayV2HTTPResponse {
+	body, _ := json.Marshal(map[string]string{"message": downloadManifestMovedMessage})
+	return buildResponseFromString(string(body), http.StatusGone)
 }
