@@ -54,46 +54,8 @@ POST /packages/restore?dataset_id=N:dataset:123
 }
 ```
 
-### 2. Download manifest with S3 Presigned URLs (`POST /download-manifest`)
-Generates a download manifest that includes presigned URLs for direct S3 access to package files.
-
-**Authentication**: Required (dataset-level permissions)
-
-**Request**:
-```bash
-POST /packages/download-manifest?dataset_id=N:dataset:123
-{
-  "nodeIds": [
-    "string"
-  ]
-}
-```
-
-**Response**:
-```json
-{
-  "header": {
-    "count": 0,
-    "size": 0
-  },
-  "data": [
-    {
-      "nodeId": "string",
-      "fileName": "string",
-      "packageName": "string",
-      "path": [
-        "string"
-      ],
-      "url": "string",
-      "size": 0,
-      "fileExtension": "string"
-    }
-  ]
-}
-```
-
-**Query Parameters**:
-- `dataset_id` (required): Dataset node ID
+### 2. Download manifest (`POST /download-manifest`): removed
+Answers 410. Workspace downloads go through download-service (`POST /downloads/manifests`, or `POST /downloads/files/url` for one package's file), which caps and records them.
 
 ### 3. CloudFront Signed URLs (`GET /cloudfront/sign`)
 Generates CloudFront signed URLs for optimized content delivery with CDN caching.

@@ -150,6 +150,29 @@ func TestTrashcanRouteHandledErrors(t *testing.T) {
 	}
 }
 
+func TestDownloadManifestRouteIsGone(t *testing.T) {
+	req := newTestRequest("POST",
+		"/download-manifest",
+		"downloadManifestID",
+		map[string]string{"dataset_id": "N:dataset:1234"},
+		`{"nodeIds": ["N:package:1234"]}`)
+	claims := authorizer.Claims{
+		DatasetClaim: &dataset.Claim{
+			Role:   role.Viewer,
+			NodeId: "N:dataset:1234",
+			IntId:  1234,
+		}}
+	// No service mock: the route must not read packages or sign anything.
+	resp, err := NewHandler(req, &claims).WithService(new(MockPackagesService)).handle(context.Background())
+	if assert.NoError(t, err) {
+		assert.Equal(t, http.StatusGone, resp.StatusCode)
+		var body map[string]string
+		if assert.NoError(t, json.Unmarshal([]byte(resp.Body), &body)) {
+			assert.Contains(t, body["message"], "/downloads/manifests")
+		}
+	}
+}
+
 func newTestRequest(method string, path string, requestID string, queryParams map[string]string, body string) *events.APIGatewayV2HTTPRequest {
 	request := events.APIGatewayV2HTTPRequest{
 		QueryStringParameters: queryParams,
