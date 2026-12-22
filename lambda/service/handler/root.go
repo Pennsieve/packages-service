@@ -36,6 +36,18 @@ func (h *RequestHandler) handle(ctx context.Context) (*events.APIGatewayV2HTTPRe
 		default:
 			return h.logAndBuildError(fmt.Sprintf("method %s not allowed on /assets", h.method), http.StatusMethodNotAllowed), nil
 		}
+	case "/gallery":
+		galleryHandler := GalleryHandler{ViewerAssetsHandler: ViewerAssetsHandler{RequestHandler: *h}}
+		switch h.method {
+		case http.MethodGet:
+			return galleryHandler.handleGetGallery(ctx)
+		case http.MethodPut:
+			return galleryHandler.handlePutGallery(ctx)
+		case http.MethodDelete:
+			return galleryHandler.handleDeleteGallery(ctx)
+		default:
+			return h.logAndBuildError(fmt.Sprintf("method %s not allowed on /gallery", h.method), http.StatusMethodNotAllowed), nil
+		}
 	default:
 		if strings.HasPrefix(h.path, "/assets/") {
 			assetID := strings.TrimPrefix(h.path, "/assets/")

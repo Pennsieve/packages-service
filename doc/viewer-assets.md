@@ -45,6 +45,20 @@ Viewer assets are stored in the **organization-scoped PostgreSQL schema** (`"{or
 | `viewer_asset_id` | UUID | Foreign key to `viewer_assets.id`  |
 | `package_id`      | int  | Foreign key to `packages.id`       |
 
+**`package_tags`** (used by the [gallery](#gallery); same schema)
+
+| Column       | Type      | Description                                                        |
+|--------------|-----------|--------------------------------------------------------------------|
+| `package_id` | int       | Foreign key to `packages.id`, deleted with the package             |
+| `namespace`  | string    | `''` for user tags, `pennsieve` for system tags. Never NULL        |
+| `key`        | string    | Lowercase, trimmed, not empty (e.g. `gallery`)                     |
+| `value`      | JSONB     | Optional. A JSON object, or NULL                                   |
+| `position`   | int       | Order within the tag. NULL means no order                          |
+| `created_by` | int       | User ID. NULL once that user is deleted                            |
+| `created_at` | timestamp |                                                                    |
+
+Primary key: `(package_id, namespace, key)`.
+
 ### S3 Storage Layout
 
 All viewer asset files live under a deterministic prefix:
@@ -236,6 +250,115 @@ Migration `V20260523120300__alter_viewer_assets_for_chat.sql` says chat-scoped r
 
 - `GET /packages/assets/{asset_id}` and `GET /packages/assets` check dataset permissions only.
 - `GET /packages/assets?package_id=` (package mode) still lists chat figures linked to the package.
+
+### Gallery
+
+The gallery is the ordered list of packages a dataset editor highlights. A package is in the gallery when it has a `package_tags` row with namespace `pennsieve` and key `gallery`. Its position is its place in the list, starting at 1.
+
+**Deploy order.** The `package_tags` table comes from `V20261216101117__package_tags_as_objects.sql` in pennsieve-db-migrations. That migration must run before this code deploys. Without it, the gallery calls fail.
+
+**Tags are two fields.** `namespace` and `key` are always separate fields: in requests, responses, logs and the database. Clients must not join them into one string, and must not split a string on a colon. The gallery tag is namespace `pennsieve`, key `gallery`.
+
+**Reserved namespace.** Users can't write tags in the `pennsieve` namespace. The check ignores case and surrounding spaces. The open user-tag endpoints don't exist yet. When they are added, they must call `validateUserTag` (in `lambda/service/handler/gallery.go`). It also rejects an empty key, and a namespace or key over 255 characters.
+
+**Dataset tags are not package tags.** Dataset tags are the `tags` column on `datasets`, a VARCHAR array (migration V20190423090112). They are a column, not a table, and they are separate from `package_tags`. The gallery doesn't read them.
+
+All three routes take `dataset_id` (the dataset node ID), like `/packages/assets`. The gallery response has no asset or thumbnail data.
+
+#### Gallery response
+
+Returned by GET, and by PUT on success.
+
+```json
+{
+  "dataset_id": "N:dataset:...",
+  "namespace": "pennsieve",
+  "key": "gallery",
+  "packages": [
+    { "package_id": "N:package:...", "name": "brain.ome.tiff", "position": 1,
+      "created_by": 123, "created_at": "2026-12-16T15:04:05Z" }
+  ]
+}
+```
+
+- `namespace` and `key` are separate fields, always `pennsieve` and `gallery` here.
+- `packages` is in position order. An empty gallery is `[]`.
+- `position` runs 1, 2, 3 with no gaps. Removed packages are not counted.
+- `created_by` is the user who added the package. NULL once that user is deleted.
+- `created_at` is when the package was added to the gallery.
+- For thumbnails and asset files, call `GET /packages/assets?dataset_id=...&package_id=...` for each package.
+
+#### GET /packages/gallery
+
+Read the dataset's gallery.
+
+- **Permission**: `ViewFiles`
+- **Query params**: `dataset_id` (required)
+- **Returns**: 200 with the [gallery response](#gallery-response)
+- **Errors**: 400 if `dataset_id` is missing or unknown. 403 without `ViewFiles`. 405 for other methods.
+
+#### PUT /packages/gallery
+
+Replace the whole gallery with the list in the body.
+
+- **Permission**: `EditFiles`
+- **Query params**: `dataset_id` (required)
+- **Body**: `{ "package_ids": ["N:package:...", "N:package:..."] }`
+- **Returns**: 200 with the [gallery response](#gallery-response)
+- **Errors**: 400 (see below). 403 without `EditFiles`. 405 for other methods.
+
+Rules:
+
+- The list order is the position. The first package is 1, the next is 2, and so on.
+- Packages not in the list are removed from the gallery. `[]` clears it.
+- At most 50 IDs. More than 50 is a 400. This is checked before any package is looked up.
+- No duplicate IDs. Duplicates are a 400.
+- A missing `package_ids` is a 400. Nothing changes.
+- All or nothing. It runs in one transaction. If any package fails, nothing is written.
+- A package that stays in the gallery keeps its `created_at` and `created_by`. Only its position changes.
+- `created_by` is the user making the request.
+- Two PUTs on the same dataset run one after the other (the dataset row is locked), so positions can't mix.
+
+When a package can't be added, the 400 lists every failing package, not just the first:
+
+```json
+{ "message": "some packages can't be added to the gallery",
+  "errors": [ { "package_id": "N:package:...", "reason": "collection" } ] }
+```
+
+| `reason` | Meaning |
+|----------|---------|
+| `not_in_dataset` | Unknown package, or one from another dataset |
+| `collection` | The package's `type` is `Collection` |
+| `removed` | The package is in the trash, or was replaced by a newer upload |
+
+Only this per-package 400 is valid JSON. The other 400s (bad body, more than 50 IDs, duplicates, unknown dataset) use the service's plain error format, `{'message': '...'}` with single quotes, which JSON parsers reject. Clients should handle a parse failure.
+
+#### DELETE /packages/gallery
+
+Take one package out of the gallery. The packages after it move up, so positions stay 1, 2, 3 with no gap.
+
+- **Permission**: `EditFiles`
+- **Query params**: `dataset_id` (required), `package_id` (required, the package node ID)
+- **Returns**: 204
+- **Errors**: 400 if the package is not in the dataset (unknown, or in another dataset). 400 for a bad `dataset_id`. 403 without `EditFiles`. 405 for other methods.
+
+Rules:
+
+- **Idempotent.** A package that isn't in the gallery gets a 204 and nothing changes. Calling DELETE twice is fine.
+- **Trashed packages work.** A package in the trash, still in the dataset, is removed from the gallery and gets a 204.
+
+#### Removed packages
+
+A package is *removed* when it is in the trash (state `DELETING` or `DELETED`), or was replaced by a newer upload. The gallery uses the same rule as the assets API, based on state only (see [Removed packages are hidden](#get-packagesassets)).
+
+- **GET hides removed packages** and numbers the rest 1, 2, 3 with no gap.
+- **Trashing a package does not remove its gallery row.** Restoring it brings it back to the gallery, in its old place in the order.
+- **But a PUT drops it for good.** A PUT can't list a removed package (it is a `removed` error), so any PUT that succeeds deletes its row. Restoring it later won't bring it back. DELETE does the same.
+
+#### Permissions
+
+A gallery route without the needed permission returns 403. The `/packages/assets` routes return 401 in the same case. The ticket asks for 403 here, so don't copy the 401.
 
 ### Public Endpoint (Discover)
 

@@ -1,5 +1,7 @@
 # Plan: Package Tags & Dataset Highlights
 
+> **Superseded.** This plan is replaced by the [Gallery](viewer-assets.md#gallery) section of `viewer-assets.md`.
+
 Backend plan for the "Return of the Gallery v0" feature in packages-service.
 Dataset editors pick files to highlight; the gallery shows those files' thumbnails,
 in the editor's order, in the Pennsieve App and on Discover.

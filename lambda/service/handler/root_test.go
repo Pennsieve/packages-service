@@ -173,6 +173,42 @@ func TestDownloadManifestRouteIsGone(t *testing.T) {
 	}
 }
 
+// TestGalleryRoute checks that /gallery reaches the gallery handler. It answers
+// 403 where the asset routes answer 401, and names /gallery in its 405. No case
+// gets as far as the database.
+func TestGalleryRoute(t *testing.T) {
+	for method, tc := range map[string]struct {
+		datasetRole    role.Role
+		expectedStatus int
+		expectedBody   string
+	}{
+		http.MethodGet:    {role.None, http.StatusForbidden, "forbidden"},
+		http.MethodPut:    {role.Viewer, http.StatusForbidden, "forbidden"},
+		http.MethodDelete: {role.Viewer, http.StatusForbidden, "forbidden"},
+		http.MethodPost:   {role.Editor, http.StatusMethodNotAllowed, "not allowed on /gallery"},
+		http.MethodPatch:  {role.Editor, http.StatusMethodNotAllowed, "not allowed on /gallery"},
+	} {
+		t.Run(method, func(t *testing.T) {
+			req := newTestRequest(method,
+				"/gallery",
+				"galleryID",
+				map[string]string{"dataset_id": "N:dataset:1234"},
+				"")
+			claims := authorizer.Claims{
+				DatasetClaim: &dataset.Claim{
+					Role:   tc.datasetRole,
+					NodeId: "N:dataset:1234",
+					IntId:  1234,
+				}}
+			resp, err := NewHandler(req, &claims).WithService(new(MockPackagesService)).handle(context.Background())
+			if assert.NoError(t, err) {
+				assert.Equal(t, tc.expectedStatus, resp.StatusCode)
+				assert.Contains(t, resp.Body, tc.expectedBody)
+			}
+		})
+	}
+}
+
 func newTestRequest(method string, path string, requestID string, queryParams map[string]string, body string) *events.APIGatewayV2HTTPRequest {
 	request := events.APIGatewayV2HTTPRequest{
 		QueryStringParameters: queryParams,
