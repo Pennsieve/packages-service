@@ -579,6 +579,139 @@ paths:
         '5XX':
           $ref: '#/components/responses/Error'
 
+  /gallery:
+    get:
+      summary: Get a dataset's gallery
+      description: |
+        Returns the gallery packages in position order. A package in the trash
+        or replaced by a newer upload is left out, and the rest are numbered
+        1..n. Restoring it brings it back.
+      x-amazon-apigateway-integration:
+        $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
+      operationId: getGallery
+      security:
+        - token_dataset_auth: [ ]
+      tags:
+        - Gallery
+      parameters:
+        - in: query
+          name: dataset_id
+          schema:
+            type: string
+          required: true
+          description: dataset node id
+      responses:
+        '200':
+          description: The dataset's gallery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/galleryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '4XX':
+          $ref: '#/components/responses/Unauthorized'
+        '5XX':
+          $ref: '#/components/responses/Error'
+    put:
+      summary: Replace a dataset's gallery
+      description: |
+        Replaces the whole gallery. List order is the position: first is 1.
+        `[]` clears it. All or nothing: if any package is refused, nothing is
+        written. A package that stays keeps its `created_at` and `created_by`.
+        Needs permission to edit files.
+      x-amazon-apigateway-integration:
+        $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
+      operationId: setGallery
+      security:
+        - token_dataset_auth: [ ]
+      tags:
+        - Gallery
+      parameters:
+        - in: query
+          name: dataset_id
+          schema:
+            type: string
+          required: true
+          description: dataset node id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/putGalleryRequest'
+      responses:
+        '200':
+          description: The gallery after the change
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/galleryResponse'
+        '400':
+          description: |
+            Nothing was written. One of two bodies:
+              - **`message` only**: the request itself is wrong (bad JSON,
+                missing `package_ids`, more than 50 IDs, duplicate IDs, unknown
+                dataset). Like the service's other plain errors, this body uses
+                single quotes, so it is not valid JSON: handle a parse failure.
+              - **`message` and `errors`**: some packages can't be added. Every
+                refused package is listed with its reason.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/putGalleryErrorResponse'
+                  - type: object
+                    properties:
+                      message:
+                        type: string
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '4XX':
+          $ref: '#/components/responses/Unauthorized'
+        '5XX':
+          $ref: '#/components/responses/Error'
+    delete:
+      summary: Remove a package from a dataset's gallery
+      description: |
+        Removes the package and renumbers the rest 1..n. 204 even if it wasn't
+        in the gallery. Works on a package in the trash, which then stays out of
+        the gallery if restored. Needs permission to edit files. 400 if the
+        package isn't in the dataset.
+      x-amazon-apigateway-integration:
+        $ref: '#/components/x-amazon-apigateway-integrations/packages-service'
+      operationId: removeFromGallery
+      security:
+        - token_dataset_auth: [ ]
+      tags:
+        - Gallery
+      parameters:
+        - in: query
+          name: dataset_id
+          schema:
+            type: string
+          required: true
+          description: dataset node id
+        - in: query
+          name: package_id
+          schema:
+            type: string
+          required: true
+          description: package node id
+      responses:
+        '204':
+          description: The package is not in the gallery
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '4XX':
+          $ref: '#/components/responses/Unauthorized'
+        '5XX':
+          $ref: '#/components/responses/Error'
+
 components:
   x-amazon-apigateway-integrations:
     packages-service:
@@ -1030,3 +1163,90 @@ components:
           description: Folder layouts a whole input or output can follow (BIDS); not file formats
           items:
             $ref: '#/components/schemas/structure'
+
+    putGalleryRequest:
+      type: object
+      required:
+        - package_ids
+      properties:
+        package_ids:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          items:
+            type: string
+          description: Package node ids in gallery order. `[]` clears the gallery.
+          example: ["N:package:abc-123", "N:package:def-456"]
+
+    galleryResponse:
+      type: object
+      properties:
+        dataset_id:
+          type: string
+        namespace:
+          type: string
+          description: Tag namespace. Always a separate field from `key`.
+          example: "pennsieve"
+        key:
+          type: string
+          description: Tag key
+          example: "gallery"
+        packages:
+          type: array
+          description: In position order, `[]` when the gallery is empty.
+          items:
+            $ref: '#/components/schemas/galleryPackage'
+
+    galleryPackage:
+      type: object
+      properties:
+        package_id:
+          type: string
+          description: Package node id
+          example: "N:package:abc-123"
+        name:
+          type: string
+          description: Package name
+          example: "brain.ome.tiff"
+        position:
+          type: integer
+          description: Starts at 1, no gaps.
+          example: 1
+        created_by:
+          type: integer
+          format: int64
+          nullable: true
+          description: Id of the user who added the package. Null if that user was deleted.
+          example: 123
+        created_at:
+          type: string
+          format: date-time
+          description: When the package was added to the gallery
+
+    putGalleryErrorResponse:
+      type: object
+      required:
+        - message
+        - errors
+      properties:
+        message:
+          type: string
+          example: "some packages can't be added to the gallery"
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/galleryPackageError'
+
+    galleryPackageError:
+      type: object
+      properties:
+        package_id:
+          type: string
+          example: "N:package:abc-123"
+        reason:
+          type: string
+          enum: [not_in_dataset, collection, removed]
+          description: |
+            `not_in_dataset`: unknown, or in another dataset. `collection`:
+            collections can't be added. `removed`: in the trash or replaced.
+          example: "collection"
