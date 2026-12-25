@@ -655,3 +655,16 @@ func TestRenewUploadCredentials_UppercaseIDKeepsPrefix(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(resp.Body), &creds))
 	assert.Equal(t, ViewerAssetS3Prefix(assetsTestOrgID, 1, assetID), creds.KeyPrefix)
 }
+
+// Viewer assets of a workspace whose storage bucket is in another region are
+// uploaded to, and deleted from, that region; every other bucket is in the
+// service's, as before.
+func TestAssetBucketRegion(t *testing.T) {
+	t.Setenv("REGION", "")
+	assert.Equal(t, "us-east-1", assetBucketRegion("pennsieve-dev-viewer-assets"))
+	assert.Equal(t, "us-east-1", assetBucketRegion("pennsieve-dev-storage-use1"))
+	assert.Equal(t, "af-south-1", assetBucketRegion("pennsieve-dev-storage-afs1"))
+	t.Setenv("REGION", "eu-west-1")
+	assert.Equal(t, "eu-west-1", assetBucketRegion("pennsieve-dev-viewer-assets"))
+	assert.Equal(t, "af-south-1", assetBucketRegion("pennsieve-dev-storage-afs1"))
+}
