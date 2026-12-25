@@ -19,3 +19,9 @@ func TestForBucket(t *testing.T) {
 		})
 	}
 }
+
+func TestForBucketOr(t *testing.T) {
+	assert.Equal(t, "af-south-1", ForBucketOr("pennsieve-dev-storage-afs1", "eu-west-1"))
+	assert.Equal(t, "us-east-1", ForBucketOr("pennsieve-dev-storage-use1", "eu-west-1"))
+	assert.Equal(t, "eu-west-1", ForBucketOr("pennsieve-dev-storage", "eu-west-1"))
+}

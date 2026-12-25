@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/lib/pq"
 	"github.com/pennsieve/packages-service/api/logging"
+	"github.com/pennsieve/packages-service/api/regions"
 	"github.com/pennsieve/pennsieve-go-core/pkg/authorizer"
 	"github.com/pennsieve/pennsieve-go-core/pkg/models/permissions"
 )
@@ -919,6 +920,22 @@ func (h *ViewerAssetsHandler) linkedPackagesOrEmpty(ctx context.Context, orgID i
 
 // AWS helpers
 
+// serviceRegion is the region the service runs in.
+func serviceRegion() string {
+	if region := os.Getenv("REGION"); region != "" {
+		return region
+	}
+	return "us-east-1"
+}
+
+// assetBucketRegion is the region of a bucket viewer assets are in: an
+// organization's storage bucket can be in another region than the service
+// (its name's suffix says which), and S3 is called, and uploads are signed,
+// for the bucket's region. A name without a region suffix is in the service's.
+func assetBucketRegion(bucket string) string {
+	return regions.ForBucketOr(bucket, serviceRegion())
+}
+
 // Issue upload credentials. A variable so tests can skip STS, which needs real AWS.
 var issueUploadCredentials = func(ctx context.Context, h *ViewerAssetsHandler, bucket, keyPrefix string) (*uploadCredentialsResponse, error) {
 	return h.generateUploadCredentials(ctx, bucket, keyPrefix)
@@ -930,12 +947,7 @@ func (h *ViewerAssetsHandler) generateUploadCredentials(ctx context.Context, buc
 		return nil, fmt.Errorf("UPLOAD_CREDENTIALS_ROLE_ARN not configured")
 	}
 
-	region := os.Getenv("REGION")
-	if region == "" {
-		region = "us-east-1"
-	}
-
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(serviceRegion()))
 	if err != nil {
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
@@ -977,19 +989,17 @@ func (h *ViewerAssetsHandler) generateUploadCredentials(ctx context.Context, buc
 		SessionToken:    *result.Credentials.SessionToken,
 		Expiration:      result.Credentials.Expiration.Format(time.RFC3339),
 		Bucket:          bucket,
-		Region:          region,
-		KeyPrefix:       keyPrefix,
+		// The client uploads with these: S3 only takes requests signed for
+		// the bucket's own region.
+		Region:    assetBucketRegion(bucket),
+		KeyPrefix: keyPrefix,
 	}, nil
 }
 
 // deleteS3Prefix deletes all S3 objects under the given prefix.
 // Exported as a package function so the cleanup Lambda can reuse it.
 func deleteS3Prefix(ctx context.Context, bucket, prefix string) error {
-	region := os.Getenv("REGION")
-	if region == "" {
-		region = "us-east-1"
-	}
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(assetBucketRegion(bucket)))
 	if err != nil {
 		return fmt.Errorf("failed to load AWS config: %w", err)
 	}
